@@ -1,0 +1,69 @@
+# switchyard configuration. Copy to config.toml and fill in the <...> values.
+# Every option is documented in README.md ("Configuration").
+
+listen = "0.0.0.0:11434"     # Ollama API + /proxy/* control. Open WebUI "Ollama API" connection.
+data_dir = "/data"           # model cache, SSH known_hosts (Docker volume)
+control_api_key = "<openssl rand -hex 32>"   # required on /proxy/*: Authorization: Bearer <key>
+
+[pc]
+# name = "AI PC"                             # what messages call the PC ("💤 Waking AI PC…")
+host = "<192.168.1.50>"                      # AI PC IP or hostname
+mac  = "<AA:BB:CC:DD:EE:FF>"                 # AI PC wired NIC MAC (Wake-on-LAN)
+wol_targets = ["<192.168.1.255>:9", "255.255.255.255:9"]   # subnet broadcast first
+wake_timeout_secs = 180
+ssh_user = "<you>"
+ssh_port = 22
+ssh_key  = "/ssh/id_ed25519"                 # mounted by docker-compose.yml
+
+[ollama]
+enabled = true                               # false if Ollama isn't installed (its cached models are dropped too)
+# url = "http://<192.168.1.50>:11434"        # default: http://<pc.host>:11434
+# client_api_key = "<openssl rand -hex 32>"  # optional: Open WebUI's Ollama connection Key
+start_cmd = "sudo systemctl start ollama"
+stop_cmd  = "sudo systemctl stop ollama"
+ready_timeout_secs = 120
+load_timeout_secs  = 900
+# keep_alive = "30m"                         # keep_alive for the proxy's own preload (default: Ollama's)
+
+[strata]
+enabled = true
+listen = "0.0.0.0:8090"                      # Open WebUI "OpenAI API" connection: http://<server>:8090/v1, Provider = llama.cpp
+# url = "http://<192.168.1.50>:8080"         # Strata on the PC (use its IP); default: http://<pc.host>:8080
+client_api_key = "<openssl rand -hex 32>"    # Open WebUI must send this (connection Auth: Bearer)
+# cli = "~/.local/bin/strata"                # the strata command on the PC (source install: <Strata folder>/bin/strata)
+# auto_presets = true                        # every `strata launch` preset on the PC is a model (keys read from the PC)
+ready_timeout_secs = 900                     # Strata loads its model when it starts
+idle_unload_secs = 1800                      # treat as ejected after 30 min unused
+# unload_on_eject = true                     # an eject also frees Strata's GPU memory (POST /v1/unload)
+# drop_params = ["seed"]                     # request fields to remove before Strata sees them (rarely needed)
+
+# Optional: settings for a preset (it keeps its name), or a server that isn't one.
+# One model runs at a time; every model serves on the same port (README: "Installation").
+# [[strata.models]]
+# id = "Coder"                                                # the id in Open WebUI
+# preset = "Coder"                                            # a `strata launch` preset (or: profile = "<profile>")
+# params = { temperature = 0.6, top_p = 0.95, top_k = 20 }   # defaults when Open WebUI doesn't set them
+# idle_unload_secs = 3600                                     # per-model idle timeout
+#
+# [[strata.models]]
+# id = "<id the server reports>"                              # another server (it must serve without a key)
+# start_cmd = "<command that starts it in the background>"
+# stop_cmd = "<command that stops it>"
+
+[power]
+poll_interval_secs = 10
+idle_shutdown_secs = 600                     # suspend 10 min after nothing is loaded
+auto_suspend = true
+suspend_cmd = "sudo systemctl suspend"
+stop_services_before_suspend = true
+only_suspend_if_woken_by_proxy = true        # never auto-suspend a PC you woke yourself
+exclusive_backends = true                    # Ollama and Strata never run at the same time
+eject_suspends = true                        # Open WebUI's Eject button puts the PC to sleep
+eject_grace_secs = 10                        # a new request within this window cancels it
+embeddings_keep_strata = true                # RAG embeddings start Ollama next to Strata instead of stopping it
+model_management_keeps_strata = true         # pulling/deleting Ollama models starts Ollama next to Strata instead of stopping it
+# finish_answers_before_switch = true        # a switch waits for the other backend's running answers (default: cuts them off)
+
+[ui]
+stream_wake_progress = true                  # show wake/stop/start/load/sleep progress in chats as thinking text
+progress_interval_secs = 5                   # elapsed-time counter for each step (chat and logs)

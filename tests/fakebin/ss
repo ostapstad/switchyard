@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fake ss for tests/e2e.sh: the Strata profile "localonly" listens on another address.
+if [ -f "$FAKE_STATE/localonly" ]; then
+  echo "LISTEN 0      4096   192.168.77.1:17080      0.0.0.0:*"
+fi

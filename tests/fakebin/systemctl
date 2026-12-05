@@ -1,0 +1,7 @@
+#!/bin/sh
+# Fake systemctl for tests/e2e.sh: the unit ollama-broken "starts" and dies at once.
+case "$*" in
+  *is-active*ollama-broken*) echo failed; exit 3 ;;
+  *start*ollama-broken*)     exit 0 ;;
+  *) echo "fake systemctl: unsupported: $*" >&2; exit 1 ;;
+esac

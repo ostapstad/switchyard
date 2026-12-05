@@ -1,0 +1,42 @@
+#!/bin/sh
+# Fake Strata 0.2 Terminal for tests/e2e.sh: `strata runtime start|stop|status --profile NAME …`
+# drives tests/mock_pc.py's simulated Strata. The profile "localonly" "starts" a
+# server listening on an address the proxy can't reach (see tests/fakebin/ss).
+CTL=http://127.0.0.1:17000
+# `strata launch --list-presets --output json` / `strata profile list --output json`:
+# the fixtures in $FAKE_STATE (written by tests/e2e.sh), else none.
+if [ "$1" = launch ] && [ "$2" = --list-presets ]; then
+  cat "$FAKE_STATE/presets.json" 2>/dev/null || echo '{"schema_version": 1, "ok": true, "presets": []}'; exit 0
+fi
+if [ "$1" = profile ] && [ "$2" = list ]; then
+  cat "$FAKE_STATE/profiles.json" 2>/dev/null || echo '{"schema_version": 1, "ok": true, "profiles": []}'; exit 0
+fi
+[ "$1" = runtime ] || { echo "fake strata: only 'runtime', 'launch --list-presets' and 'profile list' are simulated" >&2; exit 2; }
+action=$2; shift 2; profile=
+while [ $# -gt 0 ]; do
+  case "$1" in --profile) profile=$2; shift 2 ;; *) shift ;; esac
+done
+logdir="${XDG_STATE_HOME:-$HOME/.local/state}/strata/runtime"
+if [ "$profile" = localonly ]; then
+  case "$action" in
+    start)  mkdir -p "$logdir" && echo "Strata server listening on http://192.168.77.1:17080" >> "$logdir/$profile.server.log"
+            touch "$FAKE_STATE/localonly" ;;
+    stop)   rm -f "$FAKE_STATE/localonly"; echo '{"ok": true, "state": "stopped"}' ;;
+    status) if [ -f "$FAKE_STATE/localonly" ]; then echo '{"ok": true, "state": "starting"}'
+            else echo '{"ok": true, "state": "stopped"}'; fi ;;
+  esac
+  exit 0
+fi
+case "$action" in
+  start)  mkdir -p "$logdir" && echo "strata-q36: loading weights for $profile" >> "$logdir/$profile.server.log"
+          r=$(curl -s -X POST "$CTL/ctl/strata/start?profile=$profile")
+          case "$r" in
+            *live*) echo "strata: this profile already has a live managed runtime" >&2; exit 6 ;;
+            *'"ok": true'*|*'"ok":true'*) ;;
+            *) echo "strata: runtime start failed for profile $profile" >&2; exit 6 ;;
+          esac ;;
+  stop)   curl -sf -X POST "$CTL/ctl/strata/stop?profile=$profile" >/dev/null
+          echo '{"ok": true, "state": "stopped"}' ;;
+  status) curl -s "$CTL/ctl/runtime_status?profile=$profile" ;;
+  *)      echo "fake strata: unsupported runtime action $action" >&2; exit 2 ;;
+esac

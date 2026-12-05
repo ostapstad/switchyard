@@ -1,0 +1,67 @@
+# Config for tests/e2e.sh: talks to tests/mock_pc.py on localhost.
+listen = "127.0.0.1:18434"
+data_dir = "target/e2e-data"
+control_api_key = "e2e-test-key-0123456789abcdef"
+
+[pc]
+host = "127.0.0.1"
+mac = "AA:BB:CC:DD:EE:FF"
+wol_targets = ["127.0.0.1:17009"]
+wol_resend_secs = 2
+wake_timeout_secs = 20
+exec = "local"
+probe_port = 17022
+
+[ollama]
+url = "http://127.0.0.1:17434"
+start_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/ollama/start"
+stop_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/ollama/stop"
+ready_timeout_secs = 10
+
+[strata]
+listen = "127.0.0.1:18080"
+client_api_key = "e2e-strata-client-key-0123456789"
+url = "http://127.0.0.1:17080"
+cli = "tests/fakebin/strata"   # a fake Strata 0.2 Terminal (`strata runtime …`, `profile list`, …)
+auto_presets = false           # section 40 turns it on
+ready_timeout_secs = 10
+idle_unload_secs = 4
+drop_params = ["drop_me"]
+
+# Models from Strata profiles (started with `strata runtime start --profile …`); the id each
+# server reports and its key come from the profile's run config (tests/e2e.sh writes them)
+[[strata.models]]
+id = "qwen3.8-flash-next"
+profile = "flash"
+params = { temperature = 0.7, top_k = 20, chat_template_kwargs = { enable_thinking = true } }
+
+[[strata.models]]
+id = "qwen3.8-flash-next-coder"
+preset = "Coder"            # a `strata launch` preset: its profile is launch-coder
+params = { reasoning_effort = "none", chat_template_kwargs = { enable_thinking = false, foo = 1 } }   # thinking off by default
+
+# A profile whose server dies while loading (Strata's runtime reports it failed)
+[[strata.models]]
+id = "qwen-failing"
+profile = "failing"
+
+# Runs, but listens on an address the proxy can't reach (tests/fakebin/strata, ss)
+[[strata.models]]
+id = "localonly"
+profile = "localonly"
+
+# This launch uses a different API key than the proxy (mock answers 401)
+[[strata.models]]
+id = "badkey"
+start_cmd = "curl -sf -X POST 'http://127.0.0.1:17000/ctl/strata/start?model=badkey'"
+stop_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/strata/stop"
+
+[power]
+poll_interval_secs = 1
+idle_shutdown_secs = 12
+eject_grace_secs = 2
+suspend_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/suspend"
+
+[ui]
+stream_wake_progress = true
+progress_interval_secs = 1

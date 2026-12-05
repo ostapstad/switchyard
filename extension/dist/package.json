@@ -1,0 +1,163 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "switchyard",
+  "title": "Switchyard",
+  "description": "Wake, preheat, eject and watch the GPU machine behind switchyard: its Strata presets and Ollama models, a live Strata monitor and a menu bar status.",
+  "icon": "icon.png",
+  "author": "switchyard",
+  "license": "MIT",
+  "categories": [
+    "Developer Tools",
+    "Productivity"
+  ],
+  "commands": [
+    {
+      "name": "models",
+      "title": "Preheat Model",
+      "subtitle": "Switchyard",
+      "description": "Pick a Strata preset or Ollama model and preheat it; eject, or wait until it answers.",
+      "mode": "view"
+    },
+    {
+      "name": "status",
+      "title": "Host Status",
+      "subtitle": "Switchyard",
+      "description": "The proxy's live status: the host, Strata and Ollama, what's loaded and when the host sleeps.",
+      "mode": "view"
+    },
+    {
+      "name": "monitor",
+      "title": "Strata Monitor",
+      "subtitle": "Switchyard",
+      "description": "Strata's monitor, refreshed every few seconds (over SSH).",
+      "mode": "view"
+    },
+    {
+      "name": "menu-bar",
+      "title": "Menu Bar",
+      "subtitle": "Switchyard",
+      "description": "The host's state in the menu bar, with its models and actions.",
+      "mode": "menu-bar",
+      "interval": "30s"
+    },
+    {
+      "name": "preheat-strata",
+      "title": "Preheat Strata",
+      "subtitle": "Switchyard",
+      "description": "Wake the host and start Strata with the running preset, or else the first one.",
+      "mode": "no-view"
+    },
+    {
+      "name": "preheat-named",
+      "title": "Preheat Model by Name",
+      "subtitle": "Switchyard",
+      "description": "Preheat the model you type, optionally with an Ollama context size.",
+      "mode": "no-view",
+      "arguments": [
+        {
+          "name": "model",
+          "placeholder": "Model",
+          "type": "text",
+          "required": true
+        },
+        {
+          "name": "context",
+          "placeholder": "Context (Ollama)",
+          "type": "text",
+          "required": false
+        }
+      ]
+    },
+    {
+      "name": "wake",
+      "title": "Wake Host",
+      "subtitle": "Switchyard",
+      "description": "Wake the host without starting a model.",
+      "mode": "no-view"
+    },
+    {
+      "name": "sleep",
+      "title": "Sleep Host",
+      "subtitle": "Switchyard",
+      "description": "Stop Strata and Ollama and suspend the host now.",
+      "mode": "no-view"
+    },
+    {
+      "name": "eject",
+      "title": "Eject All Models",
+      "subtitle": "Switchyard",
+      "description": "Unload Strata's and Ollama's models; the host then sleeps after the grace period.",
+      "mode": "no-view"
+    },
+    {
+      "name": "refresh",
+      "title": "Refresh Model Lists",
+      "subtitle": "Switchyard",
+      "description": "Forget the cached model lists and read the Strata presets again.",
+      "mode": "no-view"
+    },
+    {
+      "name": "monitor-terminal",
+      "title": "Strata Monitor in Terminal",
+      "subtitle": "Switchyard",
+      "description": "Open Strata's full interactive monitor in a terminal window, over SSH.",
+      "mode": "no-view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "proxyUrl",
+      "title": "Proxy URL",
+      "description": "The proxy's main port, or your Caddy domain.",
+      "type": "textfield",
+      "required": true,
+      "placeholder": "http://192.168.1.10:11434"
+    },
+    {
+      "name": "apiKey",
+      "title": "Control API Key",
+      "description": "control_api_key from the proxy's config.toml.",
+      "type": "password",
+      "required": true
+    },
+    {
+      "name": "pcSsh",
+      "title": "SSH Login on the Host",
+      "description": "For the Strata monitor, e.g. you@192.168.1.50 or a Host from ~/.ssh/config. Needs a key, no password prompt.",
+      "type": "textfield",
+      "required": false,
+      "placeholder": "you@192.168.1.50"
+    },
+    {
+      "name": "strataCli",
+      "title": "Strata Command on the PC",
+      "description": "The strata command on the host.",
+      "type": "textfield",
+      "required": false,
+      "default": "~/.local/bin/strata"
+    },
+    {
+      "name": "terminal",
+      "title": "Terminal App",
+      "description": "The app the full Strata monitor opens in. Not set: Ghostty when it's installed, else Terminal.",
+      "type": "appPicker",
+      "required": false
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "2.7.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.17",
+    "@types/react": "19.0.10",
+    "typescript": "5.9.3",
+    "react": "19.0.0",
+    "react-test-renderer": "19.0.0"
+  },
+  "scripts": {
+    "build": "ray build -e dist -o dist && rm -f dist/*.map",
+    "typecheck": "tsc --noEmit",
+    "dev": "ray develop",
+    "test": "../tests/extension.sh"
+  }
+}

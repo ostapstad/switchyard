@@ -1,0 +1,11 @@
+icon.png is the Open WebUI logo, unchanged: static/favicon.png from
+https://github.com/open-webui/open-webui (commit 33c1978).
+
+Copyright (c) 2023- Open WebUI Inc. [Created by Timothy Jaeryang Baek]
+All rights reserved. Used under the Open WebUI License (OPEN-WEBUI-LICENSE.txt)
+to identify the app this extension works with. This extension is not affiliated
+with or endorsed by Open WebUI.
+
+menubar.png and menubar-dark.png are the logo of Open WebUI's static/static/splash.png
+(same commit), resized to the 36 x 36 pixels a menu bar draws (18 pt at 2x) and
+filled black and white for light and dark menu bars.

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "switchyard",
+  "description": "Wake, preheat, eject and watch the GPU machine behind switchyard: its Strata presets and Ollama models, a live Strata monitor and a menu bar status.",
+  "author": {
+    "name": "switchyard"
+  },
+  "license": "MIT"
+}

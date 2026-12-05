@@ -1,0 +1,5 @@
+# Let the proxy's SSH user control Ollama and suspend the PC without a password.
+# Install on the AI PC (replace YOUR_USER; check the path with `command -v systemctl`):
+#   sudo visudo -f /etc/sudoers.d/switchyard
+# Arguments must match the commands in config.toml exactly.
+YOUR_USER ALL=(root) NOPASSWD: /usr/bin/systemctl start ollama, /usr/bin/systemctl stop ollama, /usr/bin/systemctl suspend

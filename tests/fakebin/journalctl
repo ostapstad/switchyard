@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fake journalctl for tests/e2e.sh: the log of the unit ollama-broken.
+echo "Starting Ollama..."
+echo "loading weights from shard 1/3"
+echo "CUDA error: out of memory"

@@ -1,0 +1,22 @@
+services:
+  switchyard:
+    build: .
+    image: switchyard:latest
+    pull_policy: build   # local image: build from the Dockerfile, never pull
+    container_name: switchyard
+    restart: unless-stopped
+    # Host networking so Wake-on-LAN broadcasts actually reach your LAN
+    # (broadcasts don't cross Docker's bridge NAT). The proxy listens on :11434
+    # (Ollama API) and :8090 (Strata OpenAI API); change them in config.toml.
+    network_mode: host
+    environment:
+      CONFIG_PATH: /config/config.toml
+      RUST_LOG: info
+      # HEALTH_URL: http://127.0.0.1:11434/   # set if you change `listen` in config.toml
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+      - ./ssh/id_ed25519:/ssh/id_ed25519:ro
+      - proxy-data:/data
+
+volumes:
+  proxy-data:

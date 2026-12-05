@@ -1,0 +1,31 @@
+# The proxy on your domain, over HTTPS (Caddy gets the certificate itself), next to
+# Open WebUI on the same domain. Everything of the proxy lives under /proxy, which
+# Open WebUI doesn't use. Replace ai.example.com, 192.168.1.10 (the proxy's server:
+# it uses host networking) and 192.168.1.10:3000 (Open WebUI).
+#
+#   https://ai.example.com/proxy/...          control API (control_api_key): curl, Shortcuts, the extension
+#   https://ai.example.com/proxy/strata/v1    Strata, OpenAI-compatible ([strata] client_api_key)
+#   https://ai.example.com/proxy/ollama       Ollama API, and its OpenAI API at /proxy/ollama/v1 ([ollama] client_api_key)
+#   https://ai.example.com/                   Open WebUI
+#
+# Before exposing /proxy/ollama, set [ollama] client_api_key: without it the Ollama port is open to anyone.
+# Leave out the strata or ollama block to keep that backend on your LAN; without
+# Open WebUI here, make the last block `respond 404`.
+ai.example.com {
+	handle_path /proxy/strata/* {
+		reverse_proxy 192.168.1.10:8090 {
+			flush_interval -1 # stream answers (and the wake progress) as they come
+		}
+	}
+	handle_path /proxy/ollama/* {
+		reverse_proxy 192.168.1.10:11434 {
+			flush_interval -1
+		}
+	}
+	handle /proxy/* {
+		reverse_proxy 192.168.1.10:11434
+	}
+	handle {
+		reverse_proxy 192.168.1.10:3000 # Open WebUI
+	}
+}
