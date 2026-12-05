@@ -35,6 +35,8 @@ export interface Status {
   idle_for_secs: number | null;
   suspend_in_secs: number | null;
   eject_suspend_in_secs: number | null;
+  /** Keep-awake is on: the sleep countdown is cancelled, the PC won't auto-sleep. Older proxies: absent. */
+  keep_awake?: boolean;
   last_error: string | null;
   /** Counts the proxy's errors (a new error can repeat an old one's text). Older proxies: absent. */
   error_count?: number;
@@ -137,6 +139,11 @@ export async function ejectAll(s?: Status): Promise<Reply> {
 
 export function sleep(): Promise<Reply> {
   return call("POST", "/proxy/sleep");
+}
+
+/** Cancel the sleep countdown (the PC stays awake until you sleep it); `on=false` resumes the countdown. */
+export function keepAwake(on = true): Promise<Reply> {
+  return call("POST", "/proxy/keep-awake", { on: String(on) });
 }
 
 export function purge(): Promise<Reply> {

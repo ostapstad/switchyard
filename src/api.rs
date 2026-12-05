@@ -55,6 +55,7 @@ fn control_router(ctl: Ctl) -> Router<Ctl> {
         .route("/proxy/models", get(proxy_models))
         .route("/proxy/wake", post(proxy_wake))
         .route("/proxy/sleep", post(proxy_sleep))
+        .route("/proxy/keep-awake", post(proxy_keep_awake))
         .route("/proxy/eject", post(proxy_eject))
         .route("/proxy/purge", post(proxy_purge))
         .route_layer(axum::middleware::from_fn_with_state(ctl, require_control_key))
@@ -639,6 +640,8 @@ struct ControlQuery {
     format: Option<String>,
     /// Ollama preheat: load with this context size (default: what the model's last chat used).
     num_ctx: Option<u64>,
+    /// keep-awake: `false` resumes the sleep countdown (the default: cancel it).
+    on: Option<bool>,
 }
 
 impl ControlQuery {
@@ -711,7 +714,9 @@ fn status_message(ctl: &Controller, v: &Value) -> String {
                 "Strata: stopped".into()
             });
         }
-        if let Some(s) = v["eject_suspend_in_secs"].as_u64() {
+        if v["keep_awake"].as_bool().unwrap_or(false) {
+            lines.push("⏹ Keep-awake: won't auto-sleep".into());
+        } else if let Some(s) = v["eject_suspend_in_secs"].as_u64() {
             lines.push(format!("😴 Sleeps in {} (ejected)", human_secs(s)));
         } else if let Some(s) = v["suspend_in_secs"].as_u64() {
             lines.push(format!("😴 Sleeps in {} if unused", human_secs(s)));
@@ -1035,6 +1040,43 @@ async fn proxy_sleep(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> R
     reply(
         StatusCode::ACCEPTED,
         json!({ "status": "suspending" }),
+        msg,
+        q.text(),
+    )
+}
+
+/// POST /proxy/keep-awake[?on=false]: cancel the sleep countdown — the PC stays
+/// awake until you sleep it. `?on=false` resumes the countdown with a fresh idle
+/// timer. A pending eject sleep is cancelled at once.
+async fn proxy_keep_awake(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Response {
+    let on = q.on.unwrap_or(true);
+    {
+        let st = ctl.state();
+        if !st.host_up || st.phase == "suspending" {
+            let msg = if !st.host_up {
+                format!("💤 {} is asleep: no sleep countdown is running.", ctl.cfg.pc.name)
+            } else {
+                format!("😴 {} is already going to sleep.", ctl.cfg.pc.name)
+            };
+            return reply(StatusCode::OK, json!({ "keep_awake": st.keep_awake }), msg, q.text());
+        }
+    }
+    let cancelled = ctl.set_keep_awake(on);
+    let msg = if on {
+        if cancelled {
+            format!(
+                "⏹ Keep-awake on: cancelled the pending sleep from Eject; {} stays awake until you sleep it.",
+                ctl.cfg.pc.name
+            )
+        } else {
+            format!("⏹ Keep-awake on: {} stays awake until you sleep it.", ctl.cfg.pc.name)
+        }
+    } else {
+        format!("⏰ Keep-awake off: {} sleeps when idle again.", ctl.cfg.pc.name)
+    };
+    reply(
+        StatusCode::OK,
+        json!({ "status": if on { "keeping-awake" } else { "auto-sleep" }, "keep_awake": on }),
         msg,
         q.text(),
     )

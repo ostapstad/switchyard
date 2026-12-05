@@ -249,6 +249,16 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   check("  Preheat submenu with models", items.some((t) => /qwen3\.8-flash-next-coder$/.test(t)) && items.some((t) => /qwen3\.8-flash-next-coder:latest/.test(t)), items);
   check("  the loaded model is marked", items.some((t) => t.startsWith("● ")), items);
   check("  actions", ["Eject All Models", "Sleep AI PC", "Status…", "Strata Monitor…", "Strata Monitor in Terminal", "Refresh Model Lists", "Preheat Strata"].every((t) => items.includes(t)), items);
+  // The countdown cancel/resume button: hidden while a model is loaded, on while keep-awake is on.
+  check("  no countdown item while a model is loaded", !items.some((t) => /sleep countdown/.test(t)), items);
+  await fetch(P + "/proxy/keep-awake", { method: "POST", headers: { Authorization: "Bearer " + KEY } });
+  r.unmount();
+  r = await render("menu-bar");
+  check("  keep-awake shows the resume item", await settle(r, () => all(r, "MenuBarExtra.Item").some((i) => i.props.title === "Resume sleep countdown")));
+  const hk = log.huds.length;
+  await TR.act(async () => { await all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Resume sleep countdown").props.onAction(); });
+  check("  resuming shows a HUD", log.huds.length > hk && !log.huds[hk].startsWith("❌"), log.huds.slice(hk));
+  check("  and the proxy agrees", (await status()).keep_awake !== true);
   const hn = log.huds.length;
   await TR.act(async () => { await all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Eject All Models").props.onAction(); });
   check("  Eject from the menu: HUD", log.huds.length > hn && !log.huds[hn].startsWith("❌"), log.huds.slice(hn));

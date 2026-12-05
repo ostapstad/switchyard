@@ -55,8 +55,9 @@ switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) a
 - 🟢 **Native Open WebUI controls.** Ollama keeps its own API: model list, Loaded indicator, Eject, model info, downloads. Strata gets the same Loaded indicator, Eject and Load buttons through Open WebUI's llama.cpp provider.
 - ⏏️ **Eject means sleep.** Ejecting the last loaded model suspends the PC after a short grace period.
 - 😴 **Idle sleep that respects you.** Nothing loaded for a while: services stopped, PC suspended. A PC you woke yourself (to play a game, say) is never put to sleep on its own.
+- ⏹️ **Keep-awake cancels the countdown.** The menu bar (or `POST /proxy/keep-awake`) stops the sleep countdown: no idle suspend, no eject fuse. The PC stays awake until you sleep it or resume the countdown.
 - 🎛️ **Open WebUI's settings take effect** on both backends: sampling parameters, context length, keep-alive, thinking, tools, custom parameters, headers.
-- 📱 **Remote control** for scripts and Apple Shortcuts: wake, preheat a model, eject, sleep, status, every reply readable as plain text.
+- 📱 **Remote control** for scripts and Apple Shortcuts: wake, preheat a model, eject, sleep, keep awake, status, every reply readable as plain text.
 
 ---
 
@@ -72,6 +73,7 @@ switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) a
 | Ollama gets an embedding request or a model download while Strata runs | starts Ollama next to Strata instead of stopping it. |
 | you press **Eject** | ejects the model (Strata also frees its GPU memory and keeps running), then suspends the PC after `eject_grace_secs` unless something new arrives. |
 | nothing is loaded for `idle_shutdown_secs` | stops Ollama and Strata and suspends the PC (only if the proxy woke it). |
+| keep-awake is on (`/proxy/keep-awake`) | neither countdown fires: no idle suspend, no eject fuse. A pending eject sleep is cancelled at once. |
 | a Strata model is unused for `idle_unload_secs` | treats it as ejected, which starts the idle timer. |
 | Strata or Ollama was stopped behind the proxy's back | starts it again with the next request. |
 | someone switches Strata by hand on the PC | notices it within a poll and reports the new model as running. |
@@ -435,6 +437,8 @@ curl -s -H "$AUTH" "$URL/proxy/models?format=text"        # every model you can 
 ```bash
 curl -s -X POST -H "$AUTH" "$URL/proxy/wake?backend=none&format=text"     # wake the PC, start nothing
 curl -s -X POST -H "$AUTH" "$URL/proxy/sleep?format=text"                 # stop everything and suspend now
+curl -s -X POST -H "$AUTH" "$URL/proxy/keep-awake?format=text"            # cancel the sleep countdown
+curl -s -X POST -H "$AUTH" "$URL/proxy/keep-awake?on=false&format=text"   # resume it (fresh idle timer)
 ```
 
 **Preheat** (wake if needed, start the backend, load the model)
@@ -492,7 +496,7 @@ A backend that runs is read again at once; the other's models come back the next
 | **Preheat Model** | Your Strata presets and Ollama models in a searchable list, filterable by backend, tagged *Loaded*, *Loading…* or *Running*. ↵ preheats; ⌘↵ preheats and counts until the model answers (or says why its start failed); ⌘K picks an Ollama context size; ⌘E ejects (Strata or Ollama). |
 | **Host Status** | The proxy's status, live: the PC, Strata, Ollama, what's ready, when the PC sleeps, the last error. Actions to preheat, wake, eject, sleep (asks first) and open the monitor. |
 | **Strata Monitor** | Strata's monitor (`strata monitor --once`, over SSH), refreshed every 3 s inside the launcher. ⌘T opens the full interactive monitor in Terminal. |
-| **Menu Bar** | Open WebUI's logo in the menu bar, with what's loaded (or happening) as its title, and a menu with the status, a **Preheat** submenu of every model, and the actions. Refreshes every 30 s and whenever you open it. |
+| **Menu Bar** | Open WebUI's logo in the menu bar, with what's loaded (or happening) as its title, and a menu with the status, a **Preheat** submenu of every model, and the actions. While a sleep countdown is running it offers **Cancel sleep countdown** (and **Resume sleep countdown** once cancelled). Refreshes every 30 s and whenever you open it. |
 | **Preheat Strata** | One step: starts Strata with the running preset, or else the first one. |
 | **Preheat Model by Name** | Type a model, optionally an Ollama context (`64k`, `65536`). |
 | **Wake Host**, **Sleep Host**, **Eject All Models** (Strata's and Ollama's), **Refresh Model Lists** | One step each; the proxy's reply appears as a short message. |
@@ -730,6 +734,7 @@ Every control call is one **Get Contents of URL** action, which works on iPhone,
 | Eject Strata | `https://ai.example.com/proxy/eject?backend=strata&format=text` | POST |
 | Eject Ollama | `https://ai.example.com/proxy/eject?backend=ollama&format=text` | POST |
 | Sleep | `https://ai.example.com/proxy/sleep?format=text` | POST |
+| Cancel sleep countdown | `https://ai.example.com/proxy/keep-awake?format=text` | POST |
 | Refresh models | `https://ai.example.com/proxy/purge?format=text` | POST |
 
 The reply is a short text to read, e.g. that the PC is waking and when the model will be ready.
@@ -828,11 +833,12 @@ Long cold starts are fine: Caddy has no response timeout, and the progress keeps
 | `POST /api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Wake, start, load (with the request's `options` and `keep_alive`), forward unchanged. An empty request with `keep_alive: 0` is an eject. Streaming chats and generations get the progress first (`thinking`); errors then arrive in the stream as `{"error": "…"}`. |
 | other `/api/*` (pull, push, create, copy, delete, blobs) | Changing calls wake the PC and start Ollama; streamed pull/push/create show the wake as `{"status": …}` lines. Reading calls are answered only while Ollama runs. The model list refreshes after a change. |
 | `GET /v1/models`, `/v1/models/{id}`, `POST /v1/*` | Ollama's OpenAI-compatible API, with the same wake logic. |
-| `GET /proxy/status` | State: `pc_name`, `host_up`, `phase`, `ollama_up`, `ollama_loaded`, `strata_up`, `strata_loaded`, `strata_running`, `strata_loading`, `strata_loading_model`, `strata_ready`, `ready_models`, `strata_keep_alive`, `idle_for_secs`, `suspend_in_secs`, `eject_suspend_in_secs`, `woken_by_proxy`, `inflight`, `last_error`, `error_count`, `cached_models`, `message`. |
+| `GET /proxy/status` | State: `pc_name`, `host_up`, `phase`, `ollama_up`, `ollama_loaded`, `strata_up`, `strata_loaded`, `strata_running`, `strata_loading`, `strata_loading_model`, `strata_ready`, `ready_models`, `strata_keep_alive`, `idle_for_secs`, `suspend_in_secs`, `eject_suspend_in_secs`, `keep_awake`, `woken_by_proxy`, `inflight`, `last_error`, `error_count`, `cached_models`, `message`. |
 | `GET /proxy/models` | `{"strata": [...], "ollama": [...], "all": [...], "names": {id: name}}` (`names`: presets shown under another name than their id). |
 | `POST /proxy/wake?[model=…][&backend=ollama\|strata\|none][&num_ctx=N]` | Wake and preheat in the background. Unknown models and disabled backends are refused at once. |
 | `POST /proxy/eject?backend=strata\|ollama[&model=…]` | Eject the Strata model (with `model`: only if that one is loaded), or Ollama's loaded models (with `model`: that one). Says so when nothing was loaded. `backend` defaults to `strata`. |
 | `POST /proxy/sleep` | Stop the services and suspend now. |
+| `POST /proxy/keep-awake[?on=false]` | Cancel the sleep countdown: while on, neither the idle suspend nor an eject's grace suspend fires (a pending eject sleep is cancelled at once). `on=false` resumes the countdown with a fresh idle timer. Refused while the PC is asleep or already suspending. |
 | `POST /proxy/purge[?backend=ollama\|strata]` | Forget the cached model lists; a running backend (and, for Strata, the presets) is read again at once. |
 
 All `/proxy/*` calls accept `format=text`.

@@ -64,11 +64,13 @@ function StatusMetadata({ s }: { s: Status }) {
       <Detail.Metadata.Label
         title="Sleeps"
         text={
-          sleepIn != null
-            ? `in ${humanSecs(sleepIn)}`
-            : s.host_up && !s.woken_by_proxy
-              ? "Never on its own (woken manually)"
-              : "—"
+          s.keep_awake
+            ? "Cancelled (keep-awake)"
+            : sleepIn != null
+              ? `in ${humanSecs(sleepIn)}`
+              : s.host_up && !s.woken_by_proxy
+                ? "Never on its own (woken manually)"
+                : "—"
         }
         icon={Icon.Moon}
       />

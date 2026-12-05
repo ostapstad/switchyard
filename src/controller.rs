@@ -348,6 +348,9 @@ pub struct State {
     ollama_ejected: HashMap<String, Instant>,
     /// Set by an eject: suspend the PC at this time unless something new is loaded.
     pub eject_suspend_at: Option<Instant>,
+    /// Set by `/proxy/keep-awake`: no auto-suspend at all (neither the idle one
+    /// nor an eject's) until the PC sleeps or the countdown is resumed.
+    pub keep_awake: bool,
     pub last_error: Option<String>,
     /// Counts errors, so a client can tell a new one from an old one with the same text.
     pub error_count: u64,
@@ -477,6 +480,7 @@ impl State {
         self.ollama_ejected.clear();
         self.last_discovery = None;
         self.cache.woken_by_proxy = false;
+        self.keep_awake = false;
         self.host_fails = 0;
         self.ollama_fails = 0;
         self.strata_fails = 0;
@@ -2405,10 +2409,29 @@ impl Controller {
             return;
         }
         let mut st = self.state();
+        if st.keep_awake {
+            info!("eject: keep-awake is on, the PC stays awake");
+            return;
+        }
         if st.host_up && !st.ollama_holds_model() && st.strata_loaded.is_none() {
             info!("eject: suspending {} in {}s unless something new is loaded", self.cfg.pc.name, c.eject_grace_secs);
             st.eject_suspend_at = Some(Instant::now() + Duration::from_secs(c.eject_grace_secs));
         }
+    }
+
+    /// `/proxy/keep-awake`: cancel the sleep countdown — while the flag is on the
+    /// PC is never auto-suspended (no idle suspend, no eject fuse) until it sleeps
+    /// or the countdown is resumed. Resuming starts a fresh idle countdown.
+    /// Returns whether a pending eject sleep was cancelled.
+    pub fn set_keep_awake(&self, on: bool) -> bool {
+        let mut st = self.state();
+        st.keep_awake = on;
+        let cancelled_eject = st.eject_suspend_at.take().is_some();
+        if !on {
+            st.idle_since = None; // count down from now, not from the stale timer
+            st.update_idle();
+        }
+        cancelled_eject
     }
 
     /// llama.cpp-style residency for a Strata model id: loaded / loading / unloaded.
@@ -2626,18 +2649,23 @@ impl Controller {
                 st.eject_suspend_at = None;
             }
             st.checked = true;
-            let eject_due = st.eject_suspend_at.is_some_and(|t| Instant::now() >= t) && st.inflight == 0;
-            if eject_due {
-                st.eject_suspend_at = None;
+            // Keep-awake cancels every countdown: no eject fuse, no idle suspend.
+            if st.keep_awake {
+                false
+            } else {
+                let eject_due = st.eject_suspend_at.is_some_and(|t| Instant::now() >= t) && st.inflight == 0;
+                if eject_due {
+                    st.eject_suspend_at = None;
+                }
+                eject_due
+                    || c.power.auto_suspend
+                    && st.inflight == 0
+                    && (st.cache.woken_by_proxy || !c.power.only_suspend_if_woken_by_proxy)
+                    && st
+                        .idle_since
+                        .map(|t| t.elapsed() >= Duration::from_secs(c.power.idle_shutdown_secs))
+                        .unwrap_or(false)
             }
-            eject_due
-                || c.power.auto_suspend
-                && st.inflight == 0
-                && (st.cache.woken_by_proxy || !c.power.only_suspend_if_woken_by_proxy)
-                && st
-                    .idle_since
-                    .map(|t| t.elapsed() >= Duration::from_secs(c.power.idle_shutdown_secs))
-                    .unwrap_or(false)
         };
         if let Some(m) = idle_ejected {
             self.strata_unload_model(Some(&m)).await;
@@ -2651,7 +2679,8 @@ impl Controller {
         let st = self.state();
         let c = &self.cfg;
         let idle_for = st.idle_since.map(|t| t.elapsed().as_secs());
-        let may_suspend = c.power.auto_suspend
+        let may_suspend = !st.keep_awake
+            && c.power.auto_suspend
             && (st.cache.woken_by_proxy || !c.power.only_suspend_if_woken_by_proxy);
         json!({
             "pc_name": self.cfg.pc.name,
@@ -2679,6 +2708,7 @@ impl Controller {
                 None => Value::Null,
             },
             "eject_suspend_in_secs": st.eject_suspend_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs()),
+            "keep_awake": st.keep_awake,
             "idle_for_secs": idle_for,
             "suspend_in_secs": idle_for
                 .filter(|_| may_suspend)

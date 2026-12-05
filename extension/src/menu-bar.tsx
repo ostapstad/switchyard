@@ -8,6 +8,7 @@ import {
   headline,
   hostName,
   humanSecs,
+  keepAwake,
   modelState,
   Models,
   purge,
@@ -103,6 +104,14 @@ export default function Command() {
         {s && !s.host_up && <MenuBarExtra.Item title={`Wake ${hostName(s)}`} icon={Icon.Sun} onAction={() => hud(() => wake({ backend: "none" }))} />}
         {s && (s.strata_loaded || s.ollama_loaded.length > 0) && (
           <MenuBarExtra.Item title="Eject All Models" icon={Icon.Eject} onAction={() => hud(() => ejectAll())} />
+        )}
+        {s && s.host_up && (s.keep_awake || sleepIn != null) && (
+          <MenuBarExtra.Item
+            title={s.keep_awake ? "Resume sleep countdown" : "Cancel sleep countdown"}
+            subtitle={s.keep_awake ? "the PC stays awake until you sleep it" : undefined}
+            icon={Icon.Clock}
+            onAction={() => hud(() => keepAwake(s?.keep_awake !== true))}
+          />
         )}
         {s && s.host_up && (
           <MenuBarExtra.Item

@@ -199,6 +199,37 @@ check "still awake after idle period" has "$(pc)" '"awake":true'
 st=$(curl -s -H "$AUTH" $P/proxy/status); check "status: not woken by proxy" has "$st" '"woken_by_proxy":false'
 check "status: services down"      has "$st" '"ollama_up":false'
 
+echo "8b. Keep-awake: the sleep countdown is cancelled until it is resumed"
+curl -s -X POST -H "$AUTH" "$P/proxy/sleep" >/dev/null
+waitfor 15 "has \"\$(pc)\" '\"awake\":false'" || fail "sleep before keep-awake test"
+waitfor 10 "has \"\$(curl -s -H \"\$AUTH\" $P/proxy/status)\" '\"host_up\":false'" || fail "proxy saw sleep"
+check "keep-awake while asleep refused" has "$(curl -s -X POST -H "$AUTH" "$P/proxy/keep-awake?format=text")" 'asleep'
+curl -s -H "$AUTH" -X POST "$P/proxy/wake?backend=none" >/dev/null
+check "idle countdown running" waitfor 10 "has \"\$(curl -s -H \"\$AUTH\" $P/proxy/status)\" '\"suspend_in_secs\":[0-9]'"
+check "  and shown in the text" has "$(curl -s -H "$AUTH" "$P/proxy/status?format=text")" 'Sleeps in'
+check "cancel the countdown" has "$(curl -s -X POST -H "$AUTH" "$P/proxy/keep-awake?format=text")" 'Keep-awake on'
+st=$(curl -s -H "$AUTH" $P/proxy/status)
+check "status: keep_awake" has "$st" '"keep_awake":true'
+check "status: no countdown" has "$st" '"suspend_in_secs":null'
+check "  and the text says so" has "$(curl -s -H "$AUTH" "$P/proxy/status?format=text")" "Keep-awake: won't auto-sleep"
+sleep 15
+check "PC still awake past the idle timeout" has "$(pc)" '"awake":true'
+curl -s -H "$AUTH" -X POST "$P/proxy/wake?backend=ollama&model=$OM" >/dev/null
+waitfor 20 "has \"\$(curl -s $P/api/ps)\" '$OM'" || fail "preheat for the eject-fuse test"
+curl -s -X POST -H "$AUTH" "$P/proxy/keep-awake?on=false&format=text" >/dev/null
+curl -s -X POST -H "$AUTH" "$P/proxy/eject?backend=ollama" >/dev/null
+check "eject fuse pending" has "$(curl -s -H "$AUTH" $P/proxy/status)" '"eject_suspend_in_secs":[0-9]'
+check "keep-awake cancels the eject fuse too" has "$(curl -s -X POST -H "$AUTH" "$P/proxy/keep-awake?format=text")" 'cancelled the pending sleep from Eject'
+check "  fuse gone" has "$(curl -s -H "$AUTH" $P/proxy/status)" '"eject_suspend_in_secs":null'
+sleep 4
+check "  and no sleep follows" has "$(pc)" '"awake":true'
+check "resume the countdown" has "$(curl -s -X POST -H "$AUTH" "$P/proxy/keep-awake?on=false&format=text")" 'Keep-awake off'
+st=$(curl -s -H "$AUTH" $P/proxy/status)
+check "status: keep_awake off" has "$st" '"keep_awake":false'
+check "status: a fresh countdown" has "$st" '"suspend_in_secs":1[0-2]'
+check "the PC sleeps when idle again" waitfor 16 "has \"\$(pc)\" '\"awake\":false'"
+waitfor 10 "has \"\$(curl -s -H \"\$AUTH\" $P/proxy/status)\" '\"host_up\":false'" || fail "proxy saw sleep"
+
 
 echo "9. A brief network blip doesn't mark the PC down"
 curl -s -X POST -H "$AUTH" "$P/proxy/sleep" >/dev/null
@@ -821,7 +852,7 @@ st=$(curl -s -H "$SAUTH" $S/v1/models | jget "{m['id']:m['status']['value'] for 
 check "  Loaded: the 128K preset"         has "$st" "'Big-128K': 'loaded'"
 check "  not the 64K one (same model)"    has "$st" "'Big-64K': 'unloaded'"
 check "kept for while the PC sleeps"      grep -q '"Big 128K"' target/e2e-data11/cache.json
-check "  readable by the proxy only (it holds keys)" test "$(stat -c %a target/e2e-data11/cache.json)" = 600
+check "  readable by the proxy only (it holds keys)" test "$(python3 -c "import os;print(oct(os.stat('target/e2e-data11/cache.json').st_mode & 0o777)[-3:])")" = 600
 check "a model URL with a space works"    has "$(curl -s -H "$SAUTH" "$S/v1/models/Big%20128K")" '"id":"Big-128K"'
 check "  and with its id"                 has "$(curl -s -H "$SAUTH" "$S/v1/models/Big-128K")" '"name":"Big 128K"'
 check "  a preheat by name finds its id"  has "$(curl -s -X POST -H "$AUTH" "$P/proxy/wake?model=Big%20128K&format=text")" 'is already ready'
@@ -861,8 +892,9 @@ kill $P11PID 2>/dev/null || true
 
 echo "39b. [pc] name: the PC's name in every message"
 sed -e 's/^\[pc\]/[pc]\nname = "Gaming Rig"/' -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18445"/' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18091"/' tests/e2e.toml > target/e2e-name.toml
-rm -rf target/e2e-data-name; sed -i 's|^data_dir = .*|data_dir = "target/e2e-data-name"|' target/e2e-name.toml
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18091"/' -e 's|^data_dir = .*|data_dir = "target/e2e-data-name"|' \
+    tests/e2e.toml > target/e2e-name.toml
+rm -rf target/e2e-data-name
 PATH="$PWD/tests/fakebin:$PATH" CONFIG_PATH=target/e2e-name.toml target/debug/switchyard > target/proxy-name.log 2>&1 & PNPID=$!
 waitfor 10 "curl -sf http://127.0.0.1:18445/ >/dev/null" || fail "named proxy did not start"
 t=$(curl -s -H "$AUTH" "http://127.0.0.1:18445/proxy/status?format=text")
@@ -873,7 +905,7 @@ kill $PNPID 2>/dev/null || true
 
 echo "40. An old config gets told what replaced a removed option"
 sed -e 's/^\[strata\]/[strata]\napi_key = "old-key"/' tests/e2e.toml > target/e2e-old.toml
-out=$(CONFIG_PATH=target/e2e-old.toml timeout 5 target/debug/switchyard 2>&1 || true)
+out=$(CONFIG_PATH=target/e2e-old.toml target/debug/switchyard 2>&1 || true) # a bad config exits at once
 check "removed option explained"          has "$out" "\[strata\] api_key was removed: Strata's keys are read from each model's run config"
 
 echo "All $pass checks passed."
