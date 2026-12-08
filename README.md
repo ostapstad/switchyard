@@ -1009,18 +1009,21 @@ the pipeline runs on Forgejo, entirely on the server:
   and tests the extension. On a `v*` tag it also uploads
   `switchyard-extension-vX.Y.Z.zip` to a Forgejo release.
 - `image` lane (`docker:29`, host docker socket): builds the image once and
-  pushes it to the Forgejo registry as `:<commit>`, `:latest` and, on a tag,
-  `:<tag>` (`git.ostapstad.com/ostapstad/switchyard`).
+  tags it `:<commit>`, `:latest` and, on a tag, `:<tag>`
+  (`git.ostapstad.com/ostapstad/switchyard`).
+- `publish` lane: pushes those tags to the Forgejo registry. It is skipped
+  with a warning until `REGISTRY_USER`/`REGISTRY_TOKEN` are set (a Forgejo
+  user and a token with `read:package` + `write:package`), and its failure
+  does not block the deploy.
 - `deploy` lane (`docker:29`, host docker socket): fetches the pushed commit
-  into `/home/ostapstad/docker/switchyard`, pulls `:<commit>` and recreates the
-  container, then waits for it to report healthy. A deploy that doesn't become
-  healthy within three minutes is rolled back to the image that was running
-  before.
+  into `/home/ostapstad/docker/switchyard`, runs the image built for
+  `:<commit>` and recreates the container, then waits for it to report
+  healthy. A deploy that doesn't become healthy within three minutes is
+  rolled back to the image that was running before.
 
-The registry login uses the `REGISTRY_USER` and `REGISTRY_TOKEN` repository
-secrets (a Forgejo user and a token with `write:package`); without them it
-falls back to the workflow token. Release tags are cut with
-`git tag vX.Y.Z && git push forgejo vX.Y.Z`.
+Images are also pullable outside this server once the registry credentials are
+set: `docker pull git.ostapstad.com/ostapstad/switchyard:latest`. Release tags
+are cut with `git tag vX.Y.Z && git push forgejo vX.Y.Z`.
 
 `config.toml` and `ssh/` are gitignored, so they sit next to the checkout and
 survive every deploy. A one-time runner registration on the server (`forgejo-runner`

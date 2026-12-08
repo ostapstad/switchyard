@@ -7,13 +7,16 @@
 #                        tests the Tinycast/Raycast extension. On a `v*` tag it
 #                        also attaches the built dist to a Forgejo release.
 #   image     (deploy) – docker:29 with the host docker socket; builds the
-#                        image once and pushes it to the Forgejo registry as
-#                        :<commit>, :latest and (on a tag) :<tag>.
+#                        image once and tags it :<commit>, :latest and (on a
+#                        tag) :<tag>.
+#   publish   (deploy) – pushes those tags to the Forgejo registry. Skipped
+#                        with a warning until REGISTRY_USER/REGISTRY_TOKEN are
+#                        set; its failure does not block the deploy.
 #   deploy    (deploy) – docker:29 with the host docker socket and the live
-#                        checkout; pulls the image just published, recreates
-#                        the container on this host and waits for healthy.
-#                        Runs for pushes to main only (a tag is cut from a
-#                        commit main already deployed).
+#                        checkout; runs the image just built, recreates the
+#                        container on this host and waits for healthy. Runs
+#                        for pushes to main only (a tag is cut from a commit
+#                        main already deployed).
 #
 # The live checkout lives at /home/ostapstad/docker/switchyard, where
 # config.toml and ssh/ sit gitignored next to the tracked files: a deploy
@@ -184,9 +187,6 @@ jobs:
       image: docker:29
       options: >-
         -v /var/run/docker.sock:/var/run/docker.sock
-    env:
-      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
-      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
     steps:
       - name: setup
         run: apk add --no-cache git
@@ -200,13 +200,9 @@ jobs:
           git config --global credential.helper store
           git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://$HOST/$GITHUB_REPOSITORY.git" repo
           rm -f "$HOME/.git-credentials"
-      - name: build and push
+      - name: build and tag
         run: |
           set -eu
-          USER="${REGISTRY_USER:-$GITHUB_ACTOR}"
-          TOKEN="${REGISTRY_TOKEN:-$GITHUB_TOKEN}"
-          echo "$TOKEN" | docker login "$REGISTRY" -u "$USER" --password-stdin
-
           TAGS="-t $IMAGE:$GITHUB_SHA"
           case "$GITHUB_REF" in
             refs/tags/*) TAGS="$TAGS -t $IMAGE:${GITHUB_REF#refs/tags/}" ;;
@@ -215,11 +211,41 @@ jobs:
           case "$GITHUB_REF" in
             refs/heads/main | refs/tags/*) TAGS="$TAGS -t $IMAGE:latest" ;;
           esac
-
           docker build $TAGS repo
-          docker push --all-tags "$IMAGE"
-          echo "pushed $IMAGE"
           docker image inspect --format '{{.RepoTags}} {{.Id}}' "$IMAGE:$GITHUB_SHA"
+
+  publish:
+    needs: image
+    runs-on: deploy
+    timeout-minutes: 15
+    container:
+      image: docker:29
+      options: >-
+        -v /var/run/docker.sock:/var/run/docker.sock
+    env:
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+    steps:
+      - name: push to the registry
+        run: |
+          set -eu
+          if [ -z "${REGISTRY_TOKEN:-}" ]; then
+            echo "::warning::REGISTRY_USER / REGISTRY_TOKEN are not set; skipped the registry publish."
+            echo "Create a Forgejo token with read:package and write:package and add both secrets."
+            exit 0
+          fi
+          USER="${REGISTRY_USER:-$GITHUB_ACTOR}"
+          echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$USER" --password-stdin
+
+          # The image lane built these tags on this host's daemon.
+          docker push "$IMAGE:$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/tags/*) docker push "$IMAGE:${GITHUB_REF#refs/tags/}" ;;
+          esac
+          case "$GITHUB_REF" in
+            refs/heads/main | refs/tags/*) docker push "$IMAGE:latest" ;;
+          esac
+          echo "pushed $IMAGE"
 
   deploy:
     needs: [test, extension, image]
@@ -241,9 +267,14 @@ jobs:
       - name: deploy on this host
         run: |
           set -eu
-          USER="${REGISTRY_USER:-$GITHUB_ACTOR}"
-          TOKEN="${REGISTRY_TOKEN:-$GITHUB_TOKEN}"
-          echo "$TOKEN" | docker login "$REGISTRY" -u "$USER" --password-stdin
+          # Log in when a token exists, so a host without the local image can
+          # still pull it. The image lane built this commit on this daemon, so
+          # the deploy works even before the registry credentials are set.
+          if [ -n "${REGISTRY_TOKEN:-}" ]; then
+            USER="${REGISTRY_USER:-$GITHUB_ACTOR}"
+            echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$USER" --password-stdin \
+              || echo "::warning::registry login failed; using the locally built image."
+          fi
 
           HOST="${GITHUB_SERVER_URL#https://}"
           umask 077
