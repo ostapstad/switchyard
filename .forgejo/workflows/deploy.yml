@@ -117,6 +117,10 @@ jobs:
       - name: test the built extension
         run: cd repo && tests/extension.sh
       - name: publish the extension zip (tags only)
+        env:
+          # Optional: a GitHub token with `repo` (or contents:write) scope, to
+          # mirror the release to the public GitHub mirror too.
+          GITHUB_MIRROR_TOKEN: ${{ secrets.GITHUB_MIRROR_TOKEN }}
         run: |
           set -eu
           if [ "${GITHUB_REF#refs/tags/}" = "$GITHUB_REF" ]; then
@@ -130,53 +134,78 @@ jobs:
           cp -a repo/extension/dist/. /tmp/rel/switchyard/
           (cd /tmp/rel && python3 -m zipfile -c "$ZIP" switchyard)
           TAG="$TAG" ZIP="$ZIP" python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, urllib.error, urllib.request
 
-          api = os.environ["GITHUB_SERVER_URL"] + "/api/v1/repos/" + os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
           tag = os.environ["TAG"]
           zip_path = os.environ["ZIP"]
           name = os.path.basename(zip_path)
+          body = (
+              "The Switchyard extension for Tinycast and Raycast, built from this tag.\n\n"
+              "Install: unzip it and add the `switchyard` folder in "
+              "Settings → Extensions → Install New → Add from folder.\n\n"
+              "The proxy (Docker image) lives in this repository; see the README "
+              "for `docker compose` and the published image tags."
+          )
 
-          def call(method, url, data=None, ctype=None):
-              req = urllib.request.Request(url, data=data, method=method)
-              req.add_header("Authorization", "token " + token)
+          targets = [(
+              "forgejo",
+              os.environ["GITHUB_SERVER_URL"] + "/api/v1/repos/" + repo,
+              os.environ["GITHUB_TOKEN"],
+              "token",
+          )]
+          if os.environ.get("GITHUB_MIRROR_TOKEN"):
+              targets.append((
+                  "github",
+                  "https://api.github.com/repos/" + repo,
+                  os.environ["GITHUB_MIRROR_TOKEN"],
+                  "Bearer",
+              ))
+          else:
+              print("GITHUB_MIRROR_TOKEN is not set: skipping the GitHub release")
+
+          def call(base, token, scheme, method, path, data=None, ctype=None):
+              req = urllib.request.Request(base + path, data=data, method=method)
+              req.add_header("Authorization", scheme + " " + token)
+              req.add_header("Accept", "application/vnd.github+json")
               if ctype:
                   req.add_header("Content-Type", ctype)
               with urllib.request.urlopen(req) as r:
                   return r.read()
 
-          try:
-              release = json.loads(call("GET", api + "/releases/tags/" + tag))
-          except Exception:
-              body = json.dumps({
-                  "tag_name": tag,
-                  "name": "Switchyard " + tag,
-                  "body": (
-                      "The Switchyard extension for Tinycast and Raycast, built from this tag.\n\n"
-                      "Install: unzip it and add the `switchyard` folder in "
-                      "Settings → Extensions → Install New → Add from folder.\n\n"
-                      "The proxy container for this release is "
-                      "`git.ostapstad.com/ostapstad/switchyard:" + tag + "`."
-                  ),
-              }).encode()
-              release = json.loads(call("POST", api + "/releases", body, "application/json"))
+          for kind, api, token, scheme in targets:
+              try:
+                  release = json.loads(call(api, token, scheme, "GET", "/releases/tags/" + tag))
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise
+                  payload = json.dumps(
+                      {"tag_name": tag, "name": "Switchyard " + tag, "body": body}
+                  ).encode()
+                  release = json.loads(call(api, token, scheme, "POST", "/releases", payload, "application/json"))
 
-          rid = release["id"]
-          assets = json.loads(call("GET", api + f"/releases/{rid}/assets") or b"[]")
-          for asset in assets:
-              if asset.get("name") == name:
-                  call("DELETE", api + f"/releases/{rid}/assets/{asset['id']}")
+              rid = release["id"]
+              try:
+                  assets = json.loads(call(api, token, scheme, "GET", f"/releases/{rid}/assets") or b"[]")
+              except urllib.error.HTTPError:
+                  assets = []
+              for asset in assets:
+                  if asset.get("name") == name:
+                      call(api, token, scheme, "DELETE", f"/releases/{rid}/assets/{asset['id']}")
 
-          boundary = "----switchyard-release-boundary"
-          payload = (
-              f"--{boundary}\r\n"
-              f'Content-Disposition: form-data; name="attachment"; filename="{name}"\r\n'
-              "Content-Type: application/zip\r\n\r\n"
-          ).encode() + open(zip_path, "rb").read() + f"\r\n--{boundary}--\r\n".encode()
-          call("POST", api + f"/releases/{rid}/assets?name={name}", payload,
-               "multipart/form-data; boundary=" + boundary)
-          print("published", name)
+              if kind == "github":
+                  upload = "https://uploads.github.com/repos/" + repo + f"/releases/{rid}/assets?name={name}"
+                  call(upload, token, scheme, "POST", "", open(zip_path, "rb").read(), "application/zip")
+              else:
+                  boundary = "----switchyard-release-boundary"
+                  payload = (
+                      f"--{boundary}\r\n"
+                      f'Content-Disposition: form-data; name="attachment"; filename="{name}"\r\n'
+                      "Content-Type: application/zip\r\n\r\n"
+                  ).encode() + open(zip_path, "rb").read() + f"\r\n--{boundary}--\r\n".encode()
+                  call(api, token, scheme, "POST", f"/releases/{rid}/assets?name={name}", payload,
+                       "multipart/form-data; boundary=" + boundary)
+              print("published", name, "to", kind)
           PY
 
   image:
