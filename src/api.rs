@@ -27,7 +27,16 @@ enum Kind {
     Embed,
 }
 
+/// Default cap on a request body (chat messages, inline images). Model blobs are
+/// model layers and get a much larger limit on their own route below.
+pub const BODY_LIMIT: usize = 64 << 20;
+
 pub fn router(ctl: Ctl) -> Router {
+    // `ollama create` uploads model layers through /api/blobs/*, so those (and
+    // only those) may be far larger than a chat or embed request.
+    let blobs = Router::new()
+        .route("/api/blobs/{*rest}", axum::routing::any(passthrough))
+        .layer(axum::extract::DefaultBodyLimit::max(1 << 30));
     Router::new()
         .route("/", get(|| async { "Ollama is running" }))
         .route("/api/version", get(version))
@@ -41,10 +50,11 @@ pub fn router(ctl: Ctl) -> Router {
         .route("/v1/models", get(v1_models))
         .route("/v1/models/{id}", get(v1_model))
         .route("/v1/{*rest}", post(v1_forward))
+        .merge(blobs)
         .merge(control_router(ctl.clone()))
         .fallback(passthrough)
         .layer(axum::middleware::from_fn_with_state(ctl.clone(), require_ollama_key))
-        .layer(axum::extract::DefaultBodyLimit::max(1 << 30))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(ctl)
 }
 
@@ -116,10 +126,15 @@ pub fn bearer(h: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Constant-time comparison (doesn't leak how many leading characters matched).
+/// Compare two API keys in constant time. Both are hashed to a fixed 32-byte
+/// digest first, so neither the key's content nor its length leaks through the
+/// comparison time.
 pub fn keys_match(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    use ring::digest::{digest, SHA256};
+    use subtle::ConstantTimeEq;
+    let ha = digest(&SHA256, a.as_bytes());
+    let hb = digest(&SHA256, b.as_bytes());
+    ha.as_ref().ct_eq(hb.as_ref()).into()
 }
 
 // ------------------------------------------------------------------ helpers

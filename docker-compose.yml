@@ -16,7 +16,8 @@ services:
     volumes:
       - ./config.toml:/config/config.toml:ro
       - ./ssh/id_ed25519:/ssh/id_ed25519:ro
-      - proxy-data:/data
-
-volumes:
-  proxy-data:
+      # No volume for /data on purpose: its contents (the model cache, known_hosts,
+      # a private copy of the SSH key) are rebuilt from the PC and the bind mounts
+      # above, so they live inside the container and leave nothing on the host.
+      # They are lost when the container is recreated (a deploy); that only makes
+      # the proxy re-read the models from the PC.

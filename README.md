@@ -814,7 +814,7 @@ Everything of the proxy is under `/proxy`, which Open WebUI doesn't use, so both
 | Open WebUI | `https://ai.example.com` | its own login |
 
 > [!IMPORTANT]
-> Set `[ollama] client_api_key` before exposing `/proxy/ollama`: without it, the Ollama port answers anyone, and anyone could wake your PC and use it. Then add the key to Open WebUI's Ollama connection (its **Key** field), on your LAN too. The Strata port always needs its key. To keep a backend on your LAN, leave its block out.
+> Set `[ollama] client_api_key` before exposing `/proxy/ollama`: without it, the Ollama port answers anyone, and anyone could wake your PC and use it. Then add the key to Open WebUI's Ollama connection (its **Key** field), on your LAN too. Do the same for the Strata port with `[strata] client_api_key`: the code allows it to be empty, and then that port answers anyone too. To keep a backend on your LAN, leave its block out.
 
 Long cold starts are fine: Caddy has no response timeout, and the progress keeps the stream busy. A client's own timeout still applies (raise it, e.g. `AIOHTTP_CLIENT_TIMEOUT` in Open WebUI).
 

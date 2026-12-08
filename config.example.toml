@@ -2,7 +2,7 @@
 # Every option is documented in README.md ("Configuration").
 
 listen = "0.0.0.0:11434"     # Ollama API + /proxy/* control. Open WebUI "Ollama API" connection.
-data_dir = "/data"           # model cache, SSH known_hosts (Docker volume)
+data_dir = "/data"           # model cache, SSH known_hosts (inside the container)
 control_api_key = "<openssl rand -hex 32>"   # required on /proxy/*: Authorization: Bearer <key>
 
 [pc]

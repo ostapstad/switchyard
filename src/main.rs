@@ -61,7 +61,13 @@ async fn main() -> Result<()> {
     }
 
     while let Some(res) = servers.join_next().await {
-        res??;
+        // One listener dying (e.g. its port was taken) must not take the other
+        // one down with it: log it and keep serving until every server is gone.
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!("an HTTP server stopped: {e:#}"),
+            Err(e) => tracing::error!("an HTTP server task failed: {e}"),
+        }
     }
     Ok(())
 }

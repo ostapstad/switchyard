@@ -28,7 +28,7 @@ pub fn router(ctl: Ctl) -> Router {
     Router::new()
         .fallback(handle)
         .layer(axum::middleware::from_fn_with_state(ctl.clone(), require_client_key))
-        .layer(axum::extract::DefaultBodyLimit::max(1 << 30))
+        .layer(axum::extract::DefaultBodyLimit::max(crate::api::BODY_LIMIT))
         .with_state(ctl)
 }
 

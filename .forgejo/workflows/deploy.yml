@@ -2,7 +2,9 @@
 # runner, because this repository is mirrored to GitHub with Actions disabled.
 #
 # Two lanes, each on its own runner label (registered on the server):
-#   ci     – rust:1-bookworm container; compiles and runs the unit tests
+#   ci     – rust:1-bookworm container; compiles and runs the unit tests, and
+#            (in the extension lane, with node 22 added) typechecks, builds and
+#            tests the Tinycast extension
 #   deploy – docker:29 container with the host docker socket and the live
 #            checkout mounted; rebuilds the image and recreates the container
 #            on the docker daemon of this very host (no SSH, no registry).
@@ -54,8 +56,51 @@ jobs:
       - name: test
         run: cd repo && cargo test --release --locked
 
+  extension:
+    runs-on: ci
+    timeout-minutes: 30
+    container:
+      image: rust:1-bookworm
+      # Same persistent registry cache as the test lane (kept in the image's
+      # own /usr/local/cargo/bin; only the registry is mounted).
+      options: >-
+        -v /mnt/vm-data/ci-cache/switchyard-cargo:/usr/local/cargo/registry
+    steps:
+      - name: checkout
+        run: |
+          set -e
+          HOST="${GITHUB_SERVER_URL#https://}"
+          umask 077
+          printf 'https://oauth2:%s@%s\n' "$GITHUB_TOKEN" "$HOST" > "$HOME/.git-credentials"
+          umask 022
+          git config --global credential.helper store
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://$HOST/$GITHUB_REPOSITORY.git" repo
+          rm -f "$HOME/.git-credentials"
+      - name: install node 22
+        run: |
+          set -e
+          # python3 drives the extension tests (mock PC); Debian's node is too
+          # old, and @raycast/api 2.7.3 needs node >= 22.22.2.
+          apt-get update
+          apt-get install -y --no-install-recommends python3
+          VER=$(curl -fsSL https://nodejs.org/dist/index.json \
+            | grep -o '"version":"v22[^"]*"' | head -1 | cut -d'"' -f4)
+          curl -fsSL "https://nodejs.org/dist/$VER/node-$VER-linux-x64.tar.gz" | tar -xz -C /usr/local --strip-components=1
+          node --version
+          npm --version
+      - name: build the proxy the extension tests drive
+        run: cd repo && cargo build --locked
+      - name: install, typecheck and build the extension
+        run: |
+          cd repo/extension
+          npm ci
+          npm run typecheck
+          npm run build
+      - name: test the built extension
+        run: cd repo && tests/extension.sh
+
   deploy:
-    needs: test
+    needs: [test, extension]
     runs-on: deploy
     timeout-minutes: 20
     container:
@@ -89,7 +134,14 @@ jobs:
           # leave the checkout writable for the human who owns it
           chown -R 1000:1000 "$DEPLOY_DIR"
 
-          docker compose up -d --build
+          if ! docker compose up -d --build; then
+            echo "deploy build/up failed -> rolling back to $PREV" >&2
+            git checkout -f "$PREV"
+            chown -R 1000:1000 "$DEPLOY_DIR"
+            docker compose up -d --build
+            echo "rolled back to $PREV; the push stays red" >&2
+            exit 1
+          fi
 
           healthy=""
           for _ in $(seq 1 36); do

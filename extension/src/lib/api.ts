@@ -127,14 +127,31 @@ export function eject(backend: "strata" | "ollama", model?: string): Promise<Rep
 export async function ejectAll(s?: Status): Promise<Reply> {
   const st = s ?? (await getStatus());
   const parts: Reply[] = [];
-  if (st.strata_loaded) parts.push(await eject("strata"));
-  if (st.ollama_loaded.length) parts.push(await eject("ollama"));
+  // Name what we asked to eject from the status we started with; a reply's own
+  // text can be "nothing ejected" when the status was stale, which must not be
+  // folded into an "… ejected." message.
+  const names: string[] = [];
+  if (st.strata_loaded) {
+    const r = await eject("strata");
+    parts.push(r);
+    if (r.ok) names.push(st.strata_loaded);
+  }
+  if (st.ollama_loaded.length) {
+    const r = await eject("ollama");
+    parts.push(r);
+    if (r.ok) names.push(...st.ollama_loaded);
+  }
   if (!parts.length) return { ok: true, message: "Nothing is loaded.", body: {} };
-  // The last reply says when the PC sleeps; the others name what was ejected.
-  const names = parts.map((p) => p.message.split("\n")[0].replace(/ ejected\..*$/, "").replace(/^⏏️ /, ""));
+  const ok = parts.every((p) => p.ok);
+  if (!names.length) {
+    // Every request came back "not loaded" (the status was out of date).
+    const failure = parts.find((p) => !p.ok);
+    return { ok, message: failure ? failure.message : "Nothing was loaded.", body: {} };
+  }
+  // The last reply says when the PC sleeps; the names say what was ejected.
   const last = parts[parts.length - 1].message;
   const tail = last.includes(" ejected.") ? last.slice(last.indexOf(" ejected.") + " ejected.".length) : "";
-  return { ok: parts.every((p) => p.ok), message: `⏏️ ${names.join(", ")} ejected.${tail}`, body: {} };
+  return { ok, message: `⏏️ ${names.join(", ")} ejected.${tail}`, body: {} };
 }
 
 export function sleep(): Promise<Reply> {

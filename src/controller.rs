@@ -974,6 +974,10 @@ impl Controller {
         if let Some(m) = st.strata_loaded.take() {
             info!("Strata model {m} ejected");
         }
+        // The model is out of memory now: not "ready" any more until a load or
+        // a /health probe says otherwise (a stale `strata_ready` would make a
+        // preheat skip the reload it needs).
+        st.strata_warm = false;
         st.update_idle();
     }
 
@@ -1361,6 +1365,8 @@ impl Controller {
                     .filter_map(|m| m.get("name").and_then(Value::as_str).map(normalize_tag))
                     .collect();
                 st.cache.show.retain(|k, _| names.contains(k));
+                // Forget the remembered request settings of models that are gone.
+                st.cache.ollama_last_request.retain(|k, _| names.contains(k));
                 st.cache.ollama_models = models;
             }
             for (name, digest, data) in new_show {
@@ -1628,6 +1634,8 @@ impl Controller {
             st.strata_live = live;
             // The running model's own metadata (its context size can differ from
             // another preset of the same model), for listing it while it's off.
+            // Forget entries for models the configuration no longer has.
+            st.cache.strata_meta.retain(|id, _| sc.model(id).is_some());
             let mut meta_changed = false;
             if let Some(r) = st.strata_running.clone() {
                 let served = sc.served(&r).to_string();
@@ -2454,10 +2462,6 @@ impl Controller {
         {
             let mut st = self.state();
             st.phase = "suspending";
-            st.ollama_up = false;
-            st.strata_up = false;
-            st.ollama_ps.clear();
-            st.strata_loaded = None;
         }
         self.say(format!("😴 Putting {} to sleep{}…", self.cfg.pc.name, if force { " (requested)" } else { " (idle)" }));
         if c.power.stop_services_before_suspend {
@@ -2473,6 +2477,16 @@ impl Controller {
             info!("a request arrived while stopping services; not suspending");
             self.state().phase = "idle";
             return;
+        }
+        // Only now that we are really going to sleep: report the backends down.
+        // (Marking them down before the stop attempts would leave a stale "down"
+        // state behind if the suspend is aborted or does not take effect.)
+        {
+            let mut st = self.state();
+            st.ollama_up = false;
+            st.strata_up = false;
+            st.ollama_ps.clear();
+            st.strata_loaded = None;
         }
         // The SSH session usually dies as the machine goes down; that's expected.
         if let Err(e) = self.remote.run(&c.power.suspend_cmd, Duration::from_secs(20)).await {
@@ -2499,6 +2513,9 @@ impl Controller {
                 st.last_error = Some("suspend did not take effect".into());
                 st.error_count += 1;
                 st.idle_since = Some(Instant::now()); // retry after another idle period
+                // The backends may still be running: let the next monitor tick
+                // probe them again instead of trusting the flags we just cleared.
+                st.checked = false;
             }
             st.phase = "idle";
         }
