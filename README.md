@@ -997,6 +997,25 @@ contrib/         sudoers example
 extension/       Tinycast/Raycast extension: src/ (TypeScript, React), dist/ (built, ready to add)
 ```
 
+### Continuous deployment
+
+Pushes to `main` build, test and deploy to the server automatically
+(`.forgejo/workflows/deploy.yml`). The GitHub mirror has Actions disabled, so
+the pipeline runs on Forgejo, entirely on the server:
+
+- `ci` lane (`rust:1-bookworm`): `cargo build --release` and `cargo test`, with
+  `/mnt/vm-data/ci-cache/switchyard-cargo` kept between runs.
+- `deploy` lane (`docker:29`, host docker socket): fetches the pushed commit
+  into `/home/ostapstad/docker/switchyard`, runs `docker compose up -d --build`,
+  then waits for the container to report healthy. A deploy that doesn't become
+  healthy within three minutes is rebuilt from the previous commit.
+
+`config.toml` and `ssh/` are gitignored, so they sit next to the checkout and
+survive every deploy. A one-time runner registration on the server (`forgejo-runner`
+with labels `ci` and `deploy`, `valid_volumes` allowing the socket, the checkout
+and the cargo cache) is the only prerequisite. The e2e and extension suites stay
+manual.
+
 Contributions are welcome; please run both test suites first.
 
 ---

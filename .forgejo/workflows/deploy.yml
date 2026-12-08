@@ -1,0 +1,111 @@
+# Build + test, then deploy to the server – all on the server's own Forgejo
+# runner, because this repository is mirrored to GitHub with Actions disabled.
+#
+# Two lanes, each on its own runner label (registered on the server):
+#   ci     – rust:1-bookworm container; compiles and runs the unit tests
+#   deploy – docker:29 container with the host docker socket and the live
+#            checkout mounted; rebuilds the image and recreates the container
+#            on the docker daemon of this very host (no SSH, no registry).
+#
+# The live checkout lives at /home/ostapstad/docker/switchyard, where
+# config.toml and ssh/ sit gitignored next to the tracked files: a deploy
+# only ever touches tracked files, so the seat's configuration survives.
+#
+# A deploy that does not turn healthy within 3 minutes is rolled back to the
+# previous commit and rebuilt – a bad push never leaves the proxy down.
+#
+# House rule kept: cancel-in-progress stays false – a deploy in flight is
+# never cancelled; a newer push queues behind it.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ci
+    timeout-minutes: 30
+    container:
+      image: rust:1-bookworm
+      # Persistent registry cache: the container is throwaway, the crates
+      # are not. The directory is allow-listed in the runner's valid_volumes.
+      options: >-
+        -v /mnt/vm-data/ci-cache/switchyard-cargo:/usr/local/cargo
+    steps:
+      - name: checkout
+        run: |
+          set -e
+          HOST="${GITHUB_SERVER_URL#https://}"
+          umask 077
+          printf 'https://oauth2:%s@%s\n' "$GITHUB_TOKEN" "$HOST" > "$HOME/.git-credentials"
+          umask 022
+          git config --global credential.helper store
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://$HOST/$GITHUB_REPOSITORY.git" repo
+          rm -f "$HOME/.git-credentials"
+      - name: build
+        run: cd repo && cargo build --release --locked
+      - name: test
+        run: cd repo && cargo test --release --locked
+
+  deploy:
+    needs: test
+    runs-on: deploy
+    timeout-minutes: 20
+    container:
+      image: docker:29
+      options: >-
+        -v /var/run/docker.sock:/var/run/docker.sock
+        -v /home/ostapstad/docker/switchyard:/home/ostapstad/docker/switchyard
+    env:
+      DEPLOY_DIR: /home/ostapstad/docker/switchyard
+    steps:
+      - name: setup
+        run: apk add --no-cache git
+      - name: deploy on this host
+        run: |
+          set -eu
+          HOST="${GITHUB_SERVER_URL#https://}"
+          umask 077
+          printf 'https://oauth2:%s@%s\n' "$GITHUB_TOKEN" "$HOST" > "$HOME/.git-credentials"
+          umask 022
+          git config --global credential.helper store
+          # the checkout belongs to the host user, not to this root container
+          git config --global --add safe.directory "$DEPLOY_DIR"
+
+          cd "$DEPLOY_DIR"
+          PREV=$(git rev-parse HEAD)
+          echo "deploying $GITHUB_SHA (previous: $PREV)"
+
+          git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
+          git checkout -f "$GITHUB_SHA"
+          rm -f "$HOME/.git-credentials"
+          # leave the checkout writable for the human who owns it
+          chown -R 1000:1000 "$DEPLOY_DIR"
+
+          docker compose up -d --build
+
+          healthy=""
+          for _ in $(seq 1 36); do
+            state=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' switchyard 2>/dev/null || echo missing)
+            echo "health: $state"
+            [ "$state" = healthy ] && { healthy=1; break; }
+            [ "$state" = unhealthy ] && break
+            sleep 5
+          done
+
+          if [ -z "$healthy" ]; then
+            echo "deploy unhealthy -> rolling back to $PREV" >&2
+            git checkout -f "$PREV"
+            chown -R 1000:1000 "$DEPLOY_DIR"
+            docker compose up -d --build
+            echo "rolled back to $PREV; the push stays red" >&2
+            exit 1
+          fi
+
+          docker ps --filter name=switchyard --format '{{.Names}} | {{.Status}} | {{.Image}}'
