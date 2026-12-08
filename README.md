@@ -1024,8 +1024,9 @@ the pipeline runs on Forgejo, entirely on the server:
 Images are also pullable outside this server once the registry credentials are
 set: `docker pull git.ostapstad.com/ostapstad/switchyard:latest`. Release tags
 are cut with `git tag vX.Y.Z && git push forgejo vX.Y.Z`. The release is created
-on Forgejo; add a `GITHUB_MIRROR_TOKEN` secret (a GitHub token with `repo`
-scope) to mirror it, zip included, to the public GitHub mirror as well.
+on Forgejo; add a `GH_MIRROR_TOKEN` secret (a GitHub token with `repo`
+scope — the name avoids Forgejo's reserved `GITHUB_` prefix) to mirror it,
+zip included, to the public GitHub mirror as well.
 
 `config.toml` and `ssh/` are gitignored, so they sit next to the checkout and
 survive every deploy. A one-time runner registration on the server (`forgejo-runner`

@@ -119,8 +119,10 @@ jobs:
       - name: publish the extension zip (tags only)
         env:
           # Optional: a GitHub token with `repo` (or contents:write) scope, to
-          # mirror the release to the public GitHub mirror too.
-          GITHUB_MIRROR_TOKEN: ${{ secrets.GITHUB_MIRROR_TOKEN }}
+          # mirror the release to the public GitHub mirror too. The secret is
+          # named GH_MIRROR_TOKEN because Forgejo reserves names starting with
+          # GITHUB_ for its own actions secrets.
+          GITHUB_MIRROR_TOKEN: ${{ secrets.GH_MIRROR_TOKEN }}
         run: |
           set -eu
           if [ "${GITHUB_REF#refs/tags/}" = "$GITHUB_REF" ]; then
