@@ -506,7 +506,7 @@ Every command is separate, so you can turn on only the ones you use: in Tinycast
 
 ### Install
 
-**Tinycast:** copy the project's `extension/dist` folder to your Mac (it's built and ready), then **Settings → Extensions**: turn extensions on, **Install New → Add from folder**, and pick `dist`. To update later, add the new `dist` the same way.
+**Tinycast:** download `switchyard-extension-vX.Y.Z.zip` from the project's **Releases**, unzip it, then **Settings → Extensions**: turn extensions on, **Install New → Add from folder**, and pick the unzipped `switchyard` folder. (Building from source instead: copy `extension/dist` there.) To update later, install the newer release the same way.
 
 **Raycast:** on the Mac, with Node.js installed: `cd extension && npm install && npm run dev` (this imports it into Raycast; stop it with Ctrl+C and the extension stays).
 
@@ -999,22 +999,33 @@ extension/       Tinycast/Raycast extension: src/ (TypeScript, React), dist/ (bu
 
 ### Continuous deployment
 
-Pushes to `main` build, test and deploy to the server automatically
+Pushes to `main` build, test, publish and deploy automatically
 (`.forgejo/workflows/deploy.yml`). The GitHub mirror has Actions disabled, so
 the pipeline runs on Forgejo, entirely on the server:
 
-- `ci` lane (`rust:1-bookworm`): `cargo build --release` and `cargo test`, with
+- `test` lane (`rust:1-bookworm`): `cargo build --release` and `cargo test`, with
   `/mnt/vm-data/ci-cache/switchyard-cargo` kept between runs.
+- `extension` lane (also `rust:1-bookworm`, with node 22): typechecks, builds
+  and tests the extension. On a `v*` tag it also uploads
+  `switchyard-extension-vX.Y.Z.zip` to a Forgejo release.
+- `image` lane (`docker:29`, host docker socket): builds the image once and
+  pushes it to the Forgejo registry as `:<commit>`, `:latest` and, on a tag,
+  `:<tag>` (`git.ostapstad.com/ostapstad/switchyard`).
 - `deploy` lane (`docker:29`, host docker socket): fetches the pushed commit
-  into `/home/ostapstad/docker/switchyard`, runs `docker compose up -d --build`,
-  then waits for the container to report healthy. A deploy that doesn't become
-  healthy within three minutes is rebuilt from the previous commit.
+  into `/home/ostapstad/docker/switchyard`, pulls `:<commit>` and recreates the
+  container, then waits for it to report healthy. A deploy that doesn't become
+  healthy within three minutes is rolled back to the image that was running
+  before.
+
+The registry login uses the `REGISTRY_USER` and `REGISTRY_TOKEN` repository
+secrets (a Forgejo user and a token with `write:package`); without them it
+falls back to the workflow token. Release tags are cut with
+`git tag vX.Y.Z && git push forgejo vX.Y.Z`.
 
 `config.toml` and `ssh/` are gitignored, so they sit next to the checkout and
 survive every deploy. A one-time runner registration on the server (`forgejo-runner`
 with labels `ci` and `deploy`, `valid_volumes` allowing the socket, the checkout
-and the cargo cache) is the only prerequisite. The e2e and extension suites stay
-manual.
+and the cargo cache) is the only prerequisite. The e2e suite stays manual.
 
 Contributions are welcome; please run both test suites first.
 

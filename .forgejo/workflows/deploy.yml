@@ -1,20 +1,30 @@
-# Build + test, then deploy to the server – all on the server's own Forgejo
-# runner, because this repository is mirrored to GitHub with Actions disabled.
+# Build, test, publish and deploy – all on the server's own Forgejo runner,
+# because this repository is mirrored to GitHub with Actions disabled.
 #
-# Two lanes, each on its own runner label (registered on the server):
-#   ci     – rust:1-bookworm container; compiles and runs the unit tests, and
-#            (in the extension lane, with node 22 added) typechecks, builds and
-#            tests the Tinycast extension
-#   deploy – docker:29 container with the host docker socket and the live
-#            checkout mounted; rebuilds the image and recreates the container
-#            on the docker daemon of this very host (no SSH, no registry).
+# Jobs, on the runner labels registered on the server:
+#   test      (ci)     – rust:1-bookworm; compiles and runs the unit tests
+#   extension (ci)     – rust:1-bookworm + node 22; typechecks, builds and
+#                        tests the Tinycast/Raycast extension. On a `v*` tag it
+#                        also attaches the built dist to a Forgejo release.
+#   image     (deploy) – docker:29 with the host docker socket; builds the
+#                        image once and pushes it to the Forgejo registry as
+#                        :<commit>, :latest and (on a tag) :<tag>.
+#   deploy    (deploy) – docker:29 with the host docker socket and the live
+#                        checkout; pulls the image just published, recreates
+#                        the container on this host and waits for healthy.
+#                        Runs for pushes to main only (a tag is cut from a
+#                        commit main already deployed).
 #
 # The live checkout lives at /home/ostapstad/docker/switchyard, where
 # config.toml and ssh/ sit gitignored next to the tracked files: a deploy
 # only ever touches tracked files, so the seat's configuration survives.
 #
 # A deploy that does not turn healthy within 3 minutes is rolled back to the
-# previous commit and rebuilt – a bad push never leaves the proxy down.
+# image that was running before – a bad push never leaves the proxy down.
+#
+# Registry credentials: REGISTRY_USER / REGISTRY_TOKEN repository secrets.
+# Unset, it falls back to the workflow token (which must be allowed to write
+# packages). The image path is git.ostapstad.com/ostapstad/switchyard.
 #
 # House rule kept: cancel-in-progress stays false – a deploy in flight is
 # never cancelled; a newer push queues behind it.
@@ -23,11 +33,16 @@ name: deploy
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   workflow_dispatch: {}
 
 concurrency:
   group: deploy-main
   cancel-in-progress: false
+
+env:
+  REGISTRY: git.ostapstad.com
+  IMAGE: git.ostapstad.com/ostapstad/switchyard
 
 jobs:
   test:
@@ -98,9 +113,117 @@ jobs:
           npm run build
       - name: test the built extension
         run: cd repo && tests/extension.sh
+      - name: publish the extension zip (tags only)
+        run: |
+          set -eu
+          if [ "${GITHUB_REF#refs/tags/}" = "$GITHUB_REF" ]; then
+            echo "not a tag push: not publishing a release"
+            exit 0
+          fi
+          TAG="${GITHUB_REF#refs/tags/}"
+          ZIP="/tmp/switchyard-extension-$TAG.zip"
+          # A folder the launcher can add directly: package.json at its root.
+          rm -rf /tmp/rel && mkdir -p /tmp/rel/switchyard
+          cp -a repo/extension/dist/. /tmp/rel/switchyard/
+          (cd /tmp/rel && python3 -m zipfile -c "$ZIP" switchyard)
+          TAG="$TAG" ZIP="$ZIP" python3 - <<'PY'
+          import json, os, urllib.request
+
+          api = os.environ["GITHUB_SERVER_URL"] + "/api/v1/repos/" + os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          tag = os.environ["TAG"]
+          zip_path = os.environ["ZIP"]
+          name = os.path.basename(zip_path)
+
+          def call(method, url, data=None, ctype=None):
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", "token " + token)
+              if ctype:
+                  req.add_header("Content-Type", ctype)
+              with urllib.request.urlopen(req) as r:
+                  return r.read()
+
+          try:
+              release = json.loads(call("GET", api + "/releases/tags/" + tag))
+          except Exception:
+              body = json.dumps({
+                  "tag_name": tag,
+                  "name": "Switchyard " + tag,
+                  "body": (
+                      "The Switchyard extension for Tinycast and Raycast, built from this tag.\n\n"
+                      "Install: unzip it and add the `switchyard` folder in "
+                      "Settings → Extensions → Install New → Add from folder.\n\n"
+                      "The proxy container for this release is "
+                      "`git.ostapstad.com/ostapstad/switchyard:" + tag + "`."
+                  ),
+              }).encode()
+              release = json.loads(call("POST", api + "/releases", body, "application/json"))
+
+          rid = release["id"]
+          assets = json.loads(call("GET", api + f"/releases/{rid}/assets") or b"[]")
+          for asset in assets:
+              if asset.get("name") == name:
+                  call("DELETE", api + f"/releases/{rid}/assets/{asset['id']}")
+
+          boundary = "----switchyard-release-boundary"
+          payload = (
+              f"--{boundary}\r\n"
+              f'Content-Disposition: form-data; name="attachment"; filename="{name}"\r\n'
+              "Content-Type: application/zip\r\n\r\n"
+          ).encode() + open(zip_path, "rb").read() + f"\r\n--{boundary}--\r\n".encode()
+          call("POST", api + f"/releases/{rid}/assets?name={name}", payload,
+               "multipart/form-data; boundary=" + boundary)
+          print("published", name)
+          PY
+
+  image:
+    needs: test
+    runs-on: deploy
+    timeout-minutes: 30
+    container:
+      image: docker:29
+      options: >-
+        -v /var/run/docker.sock:/var/run/docker.sock
+    env:
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+    steps:
+      - name: setup
+        run: apk add --no-cache git
+      - name: checkout
+        run: |
+          set -e
+          HOST="${GITHUB_SERVER_URL#https://}"
+          umask 077
+          printf 'https://oauth2:%s@%s\n' "$GITHUB_TOKEN" "$HOST" > "$HOME/.git-credentials"
+          umask 022
+          git config --global credential.helper store
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://$HOST/$GITHUB_REPOSITORY.git" repo
+          rm -f "$HOME/.git-credentials"
+      - name: build and push
+        run: |
+          set -eu
+          USER="${REGISTRY_USER:-$GITHUB_ACTOR}"
+          TOKEN="${REGISTRY_TOKEN:-$GITHUB_TOKEN}"
+          echo "$TOKEN" | docker login "$REGISTRY" -u "$USER" --password-stdin
+
+          TAGS="-t $IMAGE:$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            refs/tags/*) TAGS="$TAGS -t $IMAGE:${GITHUB_REF#refs/tags/}" ;;
+          esac
+          # `latest` follows main and every tagged release.
+          case "$GITHUB_REF" in
+            refs/heads/main | refs/tags/*) TAGS="$TAGS -t $IMAGE:latest" ;;
+          esac
+
+          docker build $TAGS repo
+          docker push --all-tags "$IMAGE"
+          echo "pushed $IMAGE"
+          docker image inspect --format '{{.RepoTags}} {{.Id}}' "$IMAGE:$GITHUB_SHA"
 
   deploy:
-    needs: [test, extension]
+    needs: [test, extension, image]
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: deploy
     timeout-minutes: 20
     container:
@@ -110,12 +233,18 @@ jobs:
         -v /home/ostapstad/docker/switchyard:/home/ostapstad/docker/switchyard
     env:
       DEPLOY_DIR: /home/ostapstad/docker/switchyard
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
     steps:
       - name: setup
         run: apk add --no-cache git
       - name: deploy on this host
         run: |
           set -eu
+          USER="${REGISTRY_USER:-$GITHUB_ACTOR}"
+          TOKEN="${REGISTRY_TOKEN:-$GITHUB_TOKEN}"
+          echo "$TOKEN" | docker login "$REGISTRY" -u "$USER" --password-stdin
+
           HOST="${GITHUB_SERVER_URL#https://}"
           umask 077
           printf 'https://oauth2:%s@%s\n' "$GITHUB_TOKEN" "$HOST" > "$HOME/.git-credentials"
@@ -126,7 +255,7 @@ jobs:
 
           cd "$DEPLOY_DIR"
           PREV=$(git rev-parse HEAD)
-          echo "deploying $GITHUB_SHA (previous: $PREV)"
+          echo "deploying $GITHUB_SHA (previous checkout: $PREV)"
 
           git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
           git checkout -f "$GITHUB_SHA"
@@ -134,14 +263,24 @@ jobs:
           # leave the checkout writable for the human who owns it
           chown -R 1000:1000 "$DEPLOY_DIR"
 
-          if ! docker compose up -d --build; then
-            echo "deploy build/up failed -> rolling back to $PREV" >&2
-            git checkout -f "$PREV"
-            chown -R 1000:1000 "$DEPLOY_DIR"
-            docker compose up -d --build
-            echo "rolled back to $PREV; the push stays red" >&2
-            exit 1
+          # Keep the image that is running now, so a bad deploy can go back to it.
+          PREV_IMAGE=$(docker inspect -f '{{.Image}}' switchyard 2>/dev/null || true)
+          if [ -n "$PREV_IMAGE" ]; then
+            docker tag "$PREV_IMAGE" switchyard:previous
           fi
+
+          rollback() {
+            echo "deploy failed -> rolling back to the previous image" >&2
+            if [ -n "$PREV_IMAGE" ]; then
+              SWITCHYARD_IMAGE=switchyard:previous docker compose up -d --pull never || true
+            else
+              echo "no previous image to roll back to" >&2
+            fi
+            exit 1
+          }
+
+          export SWITCHYARD_IMAGE="$IMAGE:$GITHUB_SHA"
+          docker compose up -d || rollback
 
           healthy=""
           for _ in $(seq 1 36); do
@@ -152,13 +291,5 @@ jobs:
             sleep 5
           done
 
-          if [ -z "$healthy" ]; then
-            echo "deploy unhealthy -> rolling back to $PREV" >&2
-            git checkout -f "$PREV"
-            chown -R 1000:1000 "$DEPLOY_DIR"
-            docker compose up -d --build
-            echo "rolled back to $PREV; the push stays red" >&2
-            exit 1
-          fi
-
+          [ -n "$healthy" ] || rollback
           docker ps --filter name=switchyard --format '{{.Names}} | {{.Status}} | {{.Image}}'
