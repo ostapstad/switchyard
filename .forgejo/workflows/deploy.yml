@@ -323,15 +323,19 @@ jobs:
           # leave the checkout writable for the human who owns it
           chown -R 1000:1000 "$DEPLOY_DIR"
 
-          # Keep the image that is running now, so a bad deploy can go back to it.
+          # Keep the image that is running now, so a bad deploy can go back to
+          # it – but only when that image is still in the daemon; the container
+          # may reference one that was pruned away.
           PREV_IMAGE=$(docker inspect -f '{{.Image}}' switchyard 2>/dev/null || true)
-          if [ -n "$PREV_IMAGE" ]; then
-            docker tag "$PREV_IMAGE" switchyard:previous
+          if [ -n "$PREV_IMAGE" ] && docker image inspect "$PREV_IMAGE" >/dev/null 2>&1; then
+            docker tag -f "$PREV_IMAGE" switchyard:previous
+          else
+            echo "the image that was running is gone; no rollback target" >&2
           fi
 
           rollback() {
             echo "deploy failed -> rolling back to the previous image" >&2
-            if [ -n "$PREV_IMAGE" ]; then
+            if docker image inspect switchyard:previous >/dev/null 2>&1; then
               SWITCHYARD_IMAGE=switchyard:previous docker compose up -d --pull never || true
             else
               echo "no previous image to roll back to" >&2
