@@ -330,7 +330,8 @@ jobs:
           # may reference one that was pruned away.
           PREV_IMAGE=$(docker inspect -f '{{.Image}}' switchyard 2>/dev/null || true)
           if [ -n "$PREV_IMAGE" ] && docker image inspect "$PREV_IMAGE" >/dev/null 2>&1; then
-            docker tag -f "$PREV_IMAGE" switchyard:previous
+            # `docker tag` overwrites the target tag; Docker 29 dropped the -f flag
+            docker tag "$PREV_IMAGE" switchyard:previous
           else
             echo "the image that was running is gone; no rollback target" >&2
           fi
