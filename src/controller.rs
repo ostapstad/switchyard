@@ -275,6 +275,17 @@ fn json_in(text: &str) -> Option<Value> {
     serde_json::from_str(text.get(a..=b)?).ok()
 }
 
+/// The launch profile Strata says is running (`strata launch --status`), if any.
+fn running_profile(status: &Value) -> Option<String> {
+    status
+        .get("running")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|r| r.get("profile"))
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
 /// How often the Strata setup (presets, run configs) is read again while the PC is awake.
 const PRESET_REFRESH: Duration = Duration::from_secs(600);
 
@@ -1508,6 +1519,15 @@ impl Controller {
         }
     }
 
+    /// The `strata launch` profile running on the PC, from Strata's own status.
+    /// Several presets can serve the same model id (a 256K and its DFlash2
+    /// variant), and a shared API key cannot tell them apart.
+    async fn launch_running_profile(&self) -> Option<String> {
+        let cmd = format!("{} launch --status --output json 2>/dev/null || true", self.cfg.strata.cli);
+        let out = self.remote.run(&cmd, Duration::from_secs(20)).await.ok()?;
+        running_profile(&json_in(&out)?)
+    }
+
     async fn refresh_strata(&self) -> bool {
         let sc = self.sc();
         let mut r = self
@@ -1576,6 +1596,30 @@ impl Controller {
                 Some((id_of(m)?, of))
             })
             .collect();
+        let live: Vec<String> = models
+            .iter()
+            .flatten()
+            .filter_map(id_of)
+            .filter(|id| !aliases.iter().any(|(a, _)| a == id))
+            .collect();
+        // Several presets can serve the same model id. When they do, the id (and
+        // even a shared key) cannot say which one is running: ask Strata for the
+        // launch profile that is really up.
+        let ambiguous = if live.is_empty() {
+            sc.models.iter().filter(|m| m.profile.is_some()).count() > 1
+        } else {
+            live.iter().any(|l| sc.models_serving(l).count() > 1)
+        };
+        let detected = if ambiguous {
+            self.launch_running_profile().await.and_then(|p| {
+                sc.models
+                    .iter()
+                    .find(|m| m.profile.as_deref() == Some(p.as_str()))
+                    .map(|m| m.id.clone())
+            })
+        } else {
+            None
+        };
         let changed = {
             let mut st = self.state();
             st.strata_up = true;
@@ -1587,12 +1631,6 @@ impl Controller {
                     st.update_idle();
                 }
             }
-            let live: Vec<String> = models
-                .iter()
-                .flatten()
-                .filter_map(id_of)
-                .filter(|id| !aliases.iter().any(|(a, _)| a == id))
-                .collect();
             let mut aliases_changed = false;
             // Forget aliases the model no longer has (and their cached entries).
             if let Some(p) = &primary {
@@ -1615,14 +1653,18 @@ impl Controller {
             // Started outside the proxy (or switched there, e.g. another
             // `strata launch`): learn which model it serves. Not while the proxy
             // starts one itself (it sets it then).
-            // Matched by the id Strata reports; two presets of the same model
-            // report the same id, and then the key that fits tells them apart.
+            // Matched by the profile Strata says is running; when that is unknown,
+            // by the id Strata reports and the key that fits.
             let fits = |m: &StrataModel| fitting.as_ref().is_none_or(|k| m.key == *k);
-            let other = st.strata_running.as_ref().is_some_and(|r| {
-                !live.is_empty() && (!live.iter().any(|l| l == sc.served(r)) || sc.model(r).is_some_and(|m| !fits(m)))
-            });
+            let wrong = detected.as_deref().is_some_and(|m| st.strata_running.as_deref() != Some(m));
+            let other = wrong
+                || st.strata_running.as_ref().is_some_and(|r| {
+                    !live.is_empty() && (!live.iter().any(|l| l == sc.served(r)) || sc.model(r).is_some_and(|m| !fits(m)))
+                });
             if (st.strata_running.is_none() || other) && st.strata_loading.is_none() {
-                let found = live.iter().find_map(|l| sc.models_serving(l).find(|m| fits(m)).map(|m| m.id.clone()));
+                let found = detected
+                    .clone()
+                    .or_else(|| live.iter().find_map(|l| sc.models_serving(l).find(|m| fits(m)).map(|m| m.id.clone())));
                 if other {
                     info!("Strata now serves {} (switched outside the proxy)", found.as_deref().unwrap_or("another model"));
                     st.strata_loaded = None;
@@ -2790,6 +2832,15 @@ mod tests {
         assert_eq!(run_config_key(&json!({})), None);
         assert_eq!(json_in("noise\n{\"a\": 1}\n"), Some(json!({"a": 1})));
         assert_eq!(json_in("no json"), None);
+        // `strata launch --status --output json` prints the JSON, then a human line
+        let status = json_in(
+            "{\"schema_version\": 1, \"ok\": true, \"running\": [{\"name\": \"big-256k\", \
+             \"profile\": \"launch-big-256k\", \"state\": \"ready\"}]}\nbig-256k: ready at http://127.0.0.1:8080\n",
+        )
+        .unwrap();
+        assert_eq!(running_profile(&status).as_deref(), Some("launch-big-256k"));
+        assert_eq!(running_profile(&json!({"ok": true, "running": []})), None);
+        assert_eq!(running_profile(&json!({"ok": false})), None);
     }
 
     #[test]
