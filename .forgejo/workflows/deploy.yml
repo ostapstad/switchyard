@@ -34,9 +34,10 @@ jobs:
     container:
       image: rust:1-bookworm
       # Persistent registry cache: the container is throwaway, the crates
-      # are not. The directory is allow-listed in the runner's valid_volumes.
+      # are not. Only the registry subdirectory is mounted – mounting all of
+      # $CARGO_HOME would hide the image's own cargo/rustc in cargo/bin.
       options: >-
-        -v /mnt/vm-data/ci-cache/switchyard-cargo:/usr/local/cargo
+        -v /mnt/vm-data/ci-cache/switchyard-cargo:/usr/local/cargo/registry
     steps:
       - name: checkout
         run: |
