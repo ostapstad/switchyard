@@ -235,7 +235,23 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   r.unmount();
 
   console.log("Menu bar");
-  await waitFor(async () => (await status()).strata_ready, 30000);
+  // This section needs the PC awake with a model loaded. The idle timers in
+  // tests/e2e.toml (Strata unloads after 4s unused, the PC suspends 12s after
+  // that) can put the PC back to sleep between sections under load, so
+  // establish the state here instead of inheriting it.
+  let mst = await status();
+  if (!mst.host_up) {
+    h = await runNoView("wake");
+    check("  the section wakes the PC", await waitFor(async () => (await status()).host_up, 30000), h);
+  }
+  const strataReady = async () => {
+    const s = await status();
+    return s.strata_loaded && s.strata_ready;
+  };
+  if (!(await strataReady())) {
+    h = await runNoView("preheat-strata");
+    check("  Strata is loaded for the menu", await waitFor(strataReady, 30000), h);
+  }
   r = await render("menu-bar");
   check("renders with the status", await settle(r, () => r.root.findByType("x-MenuBarExtra").props.isLoading === false), r.root.findByType("x-MenuBarExtra").props);
   const mb = r.root.findByType("x-MenuBarExtra").props;
@@ -256,12 +272,14 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   r = await render("menu-bar");
   check("  keep-awake shows the resume item", await settle(r, () => all(r, "MenuBarExtra.Item").some((i) => i.props.title === "Resume sleep countdown")));
   const hk = log.huds.length;
-  await TR.act(async () => { await all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Resume sleep countdown").props.onAction(); });
-  check("  resuming shows a HUD", log.huds.length > hk && !log.huds[hk].startsWith("❌"), log.huds.slice(hk));
+  const resume = all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Resume sleep countdown");
+  if (resume) await TR.act(async () => { await resume.props.onAction(); });
+  check("  resuming shows a HUD", !!resume && log.huds.length > hk && !log.huds[hk].startsWith("❌"), log.huds.slice(hk));
   check("  and the proxy agrees", (await status()).keep_awake !== true);
   const hn = log.huds.length;
-  await TR.act(async () => { await all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Eject All Models").props.onAction(); });
-  check("  Eject from the menu: HUD", log.huds.length > hn && !log.huds[hn].startsWith("❌"), log.huds.slice(hn));
+  const ejectAllItem = all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Eject All Models");
+  if (ejectAllItem) await TR.act(async () => { await ejectAllItem.props.onAction(); });
+  check("  Eject from the menu: HUD", !!ejectAllItem && log.huds.length > hn && !log.huds[hn].startsWith("❌"), log.huds.slice(hn));
   await TR.act(async () => { await all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Status…").props.onAction(); });
   check("  Status… opens the status command", log.launched.includes("status"));
   r.unmount();
