@@ -1004,7 +1004,7 @@ Pushes to `main` build, test, publish and deploy automatically
 the pipeline runs on Forgejo, entirely on the server:
 
 - `test` lane (`rust:1-bookworm`): `cargo build --release` and `cargo test`, with
-  `/mnt/vm-data/ci-cache/switchyard-cargo` kept between runs.
+  `/mnt/vm-data/ci/cache/switchyard-cargo` kept between runs.
 - `extension` lane (also `rust:1-bookworm`, with node 22): typechecks, builds
   and tests the extension. On a `v*` tag it also uploads
   `switchyard-extension-vX.Y.Z.zip` to a Forgejo release.
