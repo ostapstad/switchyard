@@ -71,10 +71,13 @@ async function call(method: "GET" | "POST", path: string, query: Record<string, 
   const url = `${proxyUrl}${path}${qs.toString() ? `?${qs}` : ""}`;
   let res: Response;
   try {
+    // Reads are quick. Some writes legitimately take minutes: /proxy/purge
+    // rereads the Strata setup over SSH, and /proxy/eject unloads Ollama models
+    // one by one. Don't call those a connection failure while they run.
     res = await fetch(url, {
       method,
       headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(method === "POST" ? 120_000 : 10_000),
     });
   } catch (e) {
     throw new ProxyError(`Can't reach the proxy at ${proxyUrl}: ${e instanceof Error ? e.message : String(e)}`);

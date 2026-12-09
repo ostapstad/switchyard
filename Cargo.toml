@@ -1,6 +1,6 @@
 [package]
 name = "switchyard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Ollama-compatible proxy for Open WebUI that wakes, manages and suspends an AI PC running Ollama and Strata"
 license = "MIT"

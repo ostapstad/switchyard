@@ -1,6 +1,7 @@
 {
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "switchyard",
+  "version": "0.2.0",
   "title": "Switchyard",
   "description": "Wake, preheat, eject and watch the GPU machine behind switchyard: its Strata presets and Ollama models, a live Strata monitor and a menu bar status.",
   "icon": "icon.png",

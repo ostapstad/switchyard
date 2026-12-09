@@ -56,7 +56,6 @@ export async function preheatAndWait(
       toast.title = firstLine(r.message);
       return;
     }
-    after?.();
     await waitReady(
       id,
       (secs, s) => {

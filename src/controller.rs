@@ -2609,10 +2609,15 @@ impl Controller {
         }
         // The Strata setup (presets, run configs): on every wake, and every 10 min while awake.
         let due = self.reads_strata_setup() && self.state().last_discovery.is_none_or(|t| t.elapsed() >= PRESET_REFRESH);
+        let mut discovery_ok = true;
         if due {
-            if let Err(e) = self.read_strata_setup().await {
-                warn!("could not read the Strata setup: {e:#}");
-            }
+            discovery_ok = match self.read_strata_setup().await {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("could not read the Strata setup: {e:#}");
+                    false
+                }
+            };
         }
         let o = c.ollama.enabled && self.refresh_ollama().await;
         // Strata answering 503 (its engine restarting) is up, just not ready.
@@ -2665,7 +2670,9 @@ impl Controller {
             if !nothing_loaded {
                 st.eject_suspend_at = None;
             }
-            st.checked = true;
+            // A failed discovery leaves the model list stale: don't claim the
+            // proxy has verified everything it relies on.
+            st.checked = discovery_ok;
             // Keep-awake cancels every countdown: no eject fuse, no idle suspend.
             if st.keep_awake {
                 false
