@@ -57,7 +57,7 @@ jobs:
       # are not. Only the registry subdirectory is mounted – mounting all of
       # $CARGO_HOME would hide the image's own cargo/rustc in cargo/bin.
       options: >-
-        -v /mnt/vm-data/ci-cache/switchyard-cargo:/usr/local/cargo/registry
+        -v /mnt/vm-data/ci/cache/switchyard-cargo:/usr/local/cargo/registry
     steps:
       - name: checkout
         run: |
@@ -82,7 +82,7 @@ jobs:
       # Same persistent registry cache as the test lane (kept in the image's
       # own /usr/local/cargo/bin; only the registry is mounted).
       options: >-
-        -v /mnt/vm-data/ci-cache/switchyard-cargo:/usr/local/cargo/registry
+        -v /mnt/vm-data/ci/cache/switchyard-cargo:/usr/local/cargo/registry
     steps:
       - name: checkout
         run: |
