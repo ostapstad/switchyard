@@ -49,6 +49,20 @@
       "mode": "no-view"
     },
     {
+      "name": "preheat-basalt",
+      "title": "Preheat Basalt",
+      "subtitle": "Switchyard",
+      "description": "Wake the host and start Basalt, loading its loaded or first model.",
+      "mode": "no-view"
+    },
+    {
+      "name": "basalt-monitor",
+      "title": "Basalt Monitor",
+      "subtitle": "Switchyard",
+      "description": "Basalt's metrics through the proxy, refreshed every few seconds.",
+      "mode": "view"
+    },
+    {
       "name": "preheat-named",
       "title": "Preheat Model by Name",
       "subtitle": "Switchyard",

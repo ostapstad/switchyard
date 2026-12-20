@@ -10,7 +10,7 @@ services:
     restart: unless-stopped
     # Host networking so Wake-on-LAN broadcasts actually reach your LAN
     # (broadcasts don't cross Docker's bridge NAT). The proxy listens on :11434
-    # (Ollama API) and :8090 (Strata OpenAI API); change them in config.toml.
+    # (Ollama API), :8090 (Strata) and :8091 (Basalt); change them in config.toml.
     network_mode: host
     environment:
       CONFIG_PATH: /config/config.toml

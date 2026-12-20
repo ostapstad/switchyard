@@ -56,6 +56,19 @@ id = "badkey"
 start_cmd = "curl -sf -X POST 'http://127.0.0.1:17000/ctl/strata/start?model=badkey'"
 stop_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/strata/stop"
 
+[basalt]
+listen = "127.0.0.1:18091"
+client_api_key = "e2e-basalt-client-key-0123456"
+url = "http://127.0.0.1:17081"
+# Basalt's own config file and key file on the "PC" (tests/e2e.sh writes them in target/e2e-data)
+config_path = "target/e2e-data/basalt_config.json"
+api_key_file = "target/e2e-data/basalt.key"
+start_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/basalt/start"
+stop_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/basalt/stop"
+ready_timeout_secs = 10
+idle_unload_secs = 4
+drop_params = ["drop_me"]
+
 [power]
 poll_interval_secs = 1
 idle_shutdown_secs = 12

@@ -44,7 +44,7 @@ export async function withHud(act: () => Promise<Reply>): Promise<void> {
 export async function preheatAndWait(
   id: string,
   label: string,
-  opts: { numCtx?: string; backend?: "ollama" | "strata" } = {},
+  opts: { numCtx?: string; backend?: "ollama" | "strata" | "basalt" } = {},
   after?: () => void,
 ): Promise<void> {
   const toast = await showToast({ style: Toast.Style.Animated, title: `Preheating ${label}…` });

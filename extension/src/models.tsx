@@ -5,7 +5,7 @@ import { eject, getModels, getStatus, modelState, ModelState, Models, purge, Sta
 import { refreshSoon, usePolling } from "./lib/hooks";
 import { preheatAndWait, withToast } from "./lib/run";
 
-type Backend = "strata" | "ollama";
+type Backend = "strata" | "basalt" | "ollama";
 
 const CONTEXTS: [string, string][] = [
   ["8K", "8192"],
@@ -39,6 +39,7 @@ export default function Command() {
 
   const sections: [Backend, string, string[]][] = [
     ["strata", "Strata", m?.strata ?? []],
+    ["basalt", "Basalt", m?.basalt ?? []],
     ["ollama", "Ollama", m?.ollama ?? []],
   ];
 
@@ -51,6 +52,7 @@ export default function Command() {
         <List.Dropdown tooltip="Backend" value={filter} onChange={(v) => setFilter(v as "all" | Backend)}>
           <List.Dropdown.Item title="All Models" value="all" />
           <List.Dropdown.Item title="Strata" value="strata" />
+          <List.Dropdown.Item title="Basalt" value="basalt" />
           <List.Dropdown.Item title="Ollama" value="ollama" />
         </List.Dropdown>
       }
@@ -70,8 +72,8 @@ export default function Command() {
       ) : isLoading ? null : (
         <List.EmptyView
           icon={Icon.Box}
-          title={filter === "all" ? "No models yet" : `No ${filter === "strata" ? "Strata" : "Ollama"} models yet`}
-          description="The proxy lists Strata presets after the PC's first wake, and Ollama models after Ollama first runs."
+          title={filter === "all" ? "No models yet" : `No ${filter === "strata" ? "Strata" : filter === "basalt" ? "Basalt" : "Ollama"} models yet`}
+          description="The proxy lists Strata presets and Basalt models after the PC's first wake, and Ollama models after Ollama first runs."
           actions={
             <ActionPanel>
               <Action title="Refresh Model Lists" icon={Icon.ArrowClockwise} onAction={purgeLists} />
@@ -127,8 +129,10 @@ function ModelItem(props: {
   const label = title(models, id);
   const state = modelState(status, id, backend);
   const tag = STATE_TAG[state];
-  // A name both backends have needs the backend said, or the proxy picks Strata.
-  const both = !!models && models.strata.includes(id) && models.ollama.includes(id);
+  // A name more than one backend has needs the backend said, or the proxy picks one.
+  const both =
+    !!models &&
+    [models.strata, models.basalt, models.ollama].filter((l) => l.includes(id)).length > 1;
   const preheat = (numCtx?: string) =>
     withToast(`Preheating ${label}…`, () => wake({ model: id, numCtx, backend: both ? backend : undefined }), refresh);
 
@@ -136,7 +140,7 @@ function ModelItem(props: {
     <List.Item
       title={label}
       subtitle={label !== id ? id : undefined}
-      icon={backend === "strata" ? Icon.ComputerChip : Icon.Box}
+      icon={backend === "strata" ? Icon.ComputerChip : backend === "basalt" ? Icon.Mountain : Icon.Box}
       keywords={[id, backend]}
       accessories={tag ? [tag] : []}
       actions={

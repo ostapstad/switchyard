@@ -6,8 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 P=http://127.0.0.1:18434
 S=http://127.0.0.1:18080
+B=http://127.0.0.1:18091
 AUTH="Authorization: Bearer e2e-test-key-0123456789abcdef"
 SAUTH="Authorization: Bearer e2e-strata-client-key-0123456789"
+BAUTH="Authorization: Bearer e2e-basalt-client-key-0123456"
 CTL=http://127.0.0.1:17000
 OM=qwen3.8-flash-next-coder:latest
 SM=qwen3.8-flash-next
@@ -23,6 +25,15 @@ pc()   { curl -s $CTL; }
 waitfor() { local i; for i in $(seq 1 "$1"); do if eval "$2"; then return 0; fi; sleep 1; done; return 1; }
 
 rm -rf target/e2e-data
+mkdir -p target/e2e-data
+# Basalt's config file and key file on the "PC": the proxy discovers both models and the key.
+cat > target/e2e-data/basalt_config.json <<'JSON'
+{"version": 2, "models": [
+  {"model": "qwen4.basalt", "alias": "qwen4", "max-context": 262144},
+  {"model": "deepseek.basalt", "alias": "deepseek", "max-context": 1048576}],
+ "server": {"host": "127.0.0.1", "port": 17081}}
+JSON
+printf 'e2e-basalt-key\n' > target/e2e-data/basalt.key
 python3 tests/mock_pc.py > target/mock_pc.log 2>&1 & MOCK=$!
 rm -rf target/fake-state && mkdir -p target/fake-state
 export FAKE_STATE="$PWD/target/fake-state"
@@ -339,7 +350,7 @@ code404=$(curl -s -o /dev/null -w '%{http_code}' -H "$SAUTH" $S/v1/chat/completi
 check "unknown model -> 404 on Strata port" test "$code404" = 404
 check "unknown model rejected by wake"   has "$(curl -s -X POST -H "$AUTH" "$P/proxy/wake?backend=strata&model=nope&format=text")" 'Unknown Strata model'
 check "unknown Ollama model rejected too" has "$(curl -s -X POST -H "$AUTH" "$P/proxy/wake?backend=ollama&model=nope:7b&format=text")" "Unknown Ollama model 'nope:7b'"
-check "/proxy/models all"                has "$(curl -s -H "$AUTH" $P/proxy/models)" '"all":\["qwen3.8-flash-next","qwen3.8-flash-next-coder","qwen-failing","localonly","badkey","qwen3.8-flash-next-coder:latest","nomic-embed-text:latest"\]'
+check "/proxy/models all"                has "$(curl -s -H "$AUTH" $P/proxy/models)" '"all":\["qwen3.8-flash-next","qwen3.8-flash-next-coder","qwen-failing","localonly","badkey","qwen4","deepseek","qwen3.8-flash-next-coder:latest","nomic-embed-text:latest"\]'
 t=$(curl -s -X POST -H "$AUTH" "$P/proxy/wake?model=$OM&format=text")
 check "Ollama model name infers Ollama"  has "$t" "Ollama with $OM"
 check "Strata stopped for Ollama"        waitfor 15 "has \"\$(pc)\" '\"services\":\[\"ollama\"\]'"
@@ -347,7 +358,7 @@ check "Strata stopped for Ollama"        waitfor 15 "has \"\$(pc)\" '\"services\
 echo "14. A service that dies while starting fails fast, with its logs (systemd)"
 curl -s -X POST $CTL/ctl/ollama/stop >/dev/null
 sed -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18439"/' -e 's#^data_dir = .*#data_dir = "target/e2e-data6"#' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18085"/' \
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18085"/' -e 's/^listen = "127.0.0.1:18091"/listen = "127.0.0.1:18092"/' \
     -e 's#^start_cmd = "curl -sf -X POST http://127.0.0.1:17000/ctl/ollama/start"#start_cmd = "systemctl --user start ollama-broken"#' \
     -e 's/^\[power\]/[power]\nauto_suspend = false/' tests/e2e.toml > target/e2e-unit.toml
 grep -q 'ollama-broken' target/e2e-unit.toml || fail "test config"
@@ -503,7 +514,7 @@ check "  with llama.cpp status values"     has "$ev" '"data":{"status":"unloaded
 
 echo "23. Optional key on the Ollama port"
 sed -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18435"/' -e 's#^data_dir = .*#data_dir = "target/e2e-data2"#' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18081"/' \
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18081"/' -e 's/^listen = "127.0.0.1:18091"/listen = "127.0.0.1:18093"/' \
     -e 's/^\[ollama\]/[ollama]\nclient_api_key = "e2e-ollama-key-0123456789abcd"/' tests/e2e.toml > target/e2e-key.toml
 grep -q 18081 target/e2e-key.toml || fail "test config"
 CONFIG_PATH=target/e2e-key.toml target/debug/switchyard > target/proxy2.log 2>&1 & P2PID=$!
@@ -532,7 +543,7 @@ check "stream:false pull: one plain reply" lacks "$r" 'Waking'
 
 echo "25. model_management_keeps_strata = false: a pull stops Strata"
 sed -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18436"/' -e 's#^data_dir = .*#data_dir = "target/e2e-data3"#' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18082"/' \
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18082"/' -e 's/^listen = "127.0.0.1:18091"/listen = "127.0.0.1:18094"/' \
     -e 's/^\[power\]/[power]\nmodel_management_keeps_strata = false\nauto_suspend = false/' tests/e2e.toml > target/e2e-mgmt.toml
 grep -q 'model_management_keeps_strata = false' target/e2e-mgmt.toml || fail "test config"
 PATH="$PWD/tests/fakebin:$PATH" CONFIG_PATH=target/e2e-mgmt.toml target/debug/switchyard > target/proxy3.log 2>&1 & P3PID=$!
@@ -645,7 +656,7 @@ curl -s -X POST -H "$AUTH" "$P/proxy/sleep" >/dev/null
 waitfor 15 "has \"\$(pc)\" '\"awake\":false'" || fail "sleep before host test"
 curl -s -X POST "$CTL/ctl/host_check?on=strict" >/dev/null
 sed -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18438"/' -e 's#^data_dir = .*#data_dir = "target/e2e-data5"#' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18084"/' -e 's#^url = "http://127.0.0.1:17080"#url = "http://localhost:17080"#' \
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18084"/' -e 's/^listen = "127.0.0.1:18091"/listen = "127.0.0.1:18095"/' -e 's#^url = "http://127.0.0.1:17080"#url = "http://localhost:17080"#' \
     -e 's/^\[power\]/[power]\nauto_suspend = false/' tests/e2e.toml > target/e2e-host.toml
 grep -q 'localhost:17080' target/e2e-host.toml || fail "test config"
 PATH="$PWD/tests/fakebin:$PATH" CONFIG_PATH=target/e2e-host.toml target/debug/switchyard > target/proxy5.log 2>&1 & P5PID=$!
@@ -778,7 +789,7 @@ kill $P8PID 2>/dev/null || true
 
 echo "38. finish_answers_before_switch = true: a switch lets the other backend finish its answer"
 sed -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18443"/' -e 's#^data_dir = .*#data_dir = "target/e2e-data10"#' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18089"/' \
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18089"/' -e 's/^listen = "127.0.0.1:18091"/listen = "127.0.0.1:18096"/' \
     -e 's/^\[power\]/[power]\nauto_suspend = false\nfinish_answers_before_switch = true/' tests/e2e.toml > target/e2e-finish.toml
 grep -q '^finish_answers_before_switch = true' target/e2e-finish.toml || fail "test config"
 PATH="$PWD/tests/fakebin:$PATH" CONFIG_PATH=target/e2e-finish.toml target/debug/switchyard > target/proxy10.log 2>&1 & P10PID=$!
@@ -813,7 +824,7 @@ kill $P10PID 2>/dev/null || true
 
 echo "39. auto_presets: the strata launch presets on the PC become models"
 sed -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18444"/' -e 's#^data_dir = .*#data_dir = "target/e2e-data11"#' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18090"/' -e 's/^auto_presets = false/auto_presets = true/' \
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18090"/' -e 's/^listen = "127.0.0.1:18091"/listen = "127.0.0.1:18097"/' -e 's/^auto_presets = false/auto_presets = true/' \
     -e 's/^\[power\]/[power]\nauto_suspend = false/' tests/e2e.toml > target/e2e-presets.toml
 rm -rf target/e2e-data11
 PATH="$PWD/tests/fakebin:$PATH" CONFIG_PATH=target/e2e-presets.toml target/debug/switchyard > target/proxy11.log 2>&1 & P11PID=$!
@@ -892,7 +903,7 @@ kill $P11PID 2>/dev/null || true
 
 echo "39b. [pc] name: the PC's name in every message"
 sed -e 's/^\[pc\]/[pc]\nname = "Gaming Rig"/' -e 's/^listen = "127.0.0.1:18434"/listen = "127.0.0.1:18445"/' \
-    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18091"/' -e 's|^data_dir = .*|data_dir = "target/e2e-data-name"|' \
+    -e 's/^listen = "127.0.0.1:18080"/listen = "127.0.0.1:18098"/' -e 's/^listen = "127.0.0.1:18091"/listen = "127.0.0.1:18099"/' -e 's|^data_dir = .*|data_dir = "target/e2e-data-name"|' \
     tests/e2e.toml > target/e2e-name.toml
 rm -rf target/e2e-data-name
 PATH="$PWD/tests/fakebin:$PATH" CONFIG_PATH=target/e2e-name.toml target/debug/switchyard > target/proxy-name.log 2>&1 & PNPID=$!
@@ -907,5 +918,62 @@ echo "40. An old config gets told what replaced a removed option"
 sed -e 's/^\[strata\]/[strata]\napi_key = "old-key"/' tests/e2e.toml > target/e2e-old.toml
 out=$(CONFIG_PATH=target/e2e-old.toml target/debug/switchyard 2>&1 || true) # a bad config exits at once
 check "removed option explained"          has "$out" "\[strata\] api_key was removed: Strata's keys are read from each model's run config"
+
+echo "41. Basalt: discovered from its config on the PC, router switching, eject, metrics"
+# The main proxy was replaced by section 38's; restart it on the usual ports for this section.
+sed -e 's/^\[power\]/[power]\nauto_suspend = true/' tests/e2e.toml > target/e2e-basalt.toml
+grep -q '127.0.0.1:18091' target/e2e-basalt.toml || fail "test config"
+CONFIG_PATH=target/e2e-basalt.toml target/debug/switchyard > target/proxy-basalt.log 2>&1 & PB=$!
+P=http://127.0.0.1:18434; S=http://127.0.0.1:18080; B=http://127.0.0.1:18091
+waitfor 10 "curl -sf $P/ >/dev/null" || fail "basalt proxy did not start"
+waitfor 10 "has \"\$(curl -s -H \"\$AUTH\" $P/proxy/status)\" '\"host_up\":true'" || true
+curl -s -X POST -H "$AUTH" "$P/proxy/sleep" >/dev/null
+waitfor 15 "has \"\$(pc)\" '\"awake\":false'" || fail "sleep before basalt test"
+waitfor 10 "has \"\$(curl -s -H \"\$AUTH\" $P/proxy/status)\" '\"host_up\":false'" || fail "proxy saw sleep"
+check "basalt models discovered and listed while asleep" has "$(curl -s -H "$BAUTH" $B/v1/models)" '"id":"qwen4"'
+check "  both of them"      has "$(curl -s -H "$BAUTH" $B/v1/models)" '"id":"deepseek"'
+check "  shown unloaded"    has "$(curl -s -H "$BAUTH" $B/v1/models)" '"status":{"value":"unloaded"}'
+check "  with their context" has "$(curl -s -H "$BAUTH" $B/v1/models)" '"context_length":262144'
+check "Basalt port without key -> 401" test "$(curl -s -o /dev/null -w '%{http_code}' $B/v1/models)" = 401
+check "in /proxy/models"    has "$(curl -s -H "$AUTH" $P/proxy/models)" '"basalt":\["qwen4","deepseek"\]'
+check "unknown basalt model rejected by wake" has "$(curl -s -X POST -H "$AUTH" "$P/proxy/wake?backend=basalt&model=nope&format=text")" 'Unknown Basalt model'
+check "basalt metrics while stopped -> 503" test "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" $P/proxy/basalt-metrics)" = 503
+out=$(curl -s -N -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen4","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+check "wake progress shown"        has "$out" 'Waking AI PC'
+check "Basalt started"             has "$out" 'Starting Basalt'
+check "model loaded through the router" has "$out" 'Loading qwen4 into memory'
+check "answer arrives (with the discovered key)" has "$out" '"content":" from basalt"'
+check "only basalt running"        has "$(pc)" '"services":\["basalt"\]'
+check "status shows basalt loaded" has "$(curl -s -H "$AUTH" $P/proxy/status)" '"basalt_loaded":\["qwen4"\]'
+check "text status says loaded"    has "$(curl -s -H "$AUTH" "$P/proxy/status?format=text")" 'Basalt: qwen4 loaded'
+check "ready_models has it"        has "$(curl -s -H "$AUTH" $P/proxy/status)" '"ready_models":\["qwen4"\]'
+m=$(curl -s -H "$BAUTH" $B/v1/models)
+check "Loaded indicator on qwen4"  has "$m" '"loaded":true'
+check "metrics through the proxy"  has "$(curl -s -H "$AUTH" $P/proxy/basalt-metrics)" '"tok_s":41.2'
+r=$(curl -s -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen4","drop_me":1,"custom_field":42,"messages":[{"role":"user","content":"hi"}]}')
+check "non-streaming response"     has "$r" '"content":"Hello from basalt"'
+check "drop_params removed"        lacks "$r" 'drop_me'
+check "custom fields reach Basalt" has "$r" '"custom_field":42'
+r=$(curl -s -H "$BAUTH" $B/v1/messages -H 'Content-Type: application/json' -d '{"model":"qwen4","messages":[{"role":"user","content":"hi"}]}')
+check "Anthropic /v1/messages passes through" has "$r" 'Hello from basalt'
+out=$(curl -s -N -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"deepseek","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+check "router switch: answer arrives" has "$out" '"content":" from basalt"'
+check "  no server restart"        lacks "$out" 'Starting Basalt'
+check "  Basalt swapped inside"    has "$(pc)" '"basalt_loaded":\["deepseek"\]'
+st=$(curl -s -H "$BAUTH" $B/v1/models | jget "{m['id']:m['status']['value'] for m in d['data']}")
+check "Loaded indicator moved"     has "$st" "'deepseek': 'loaded'"
+check "  qwen4 now unloaded"       has "$st" "'qwen4': 'unloaded'"
+code404=$(curl -s -o /dev/null -w '%{http_code}' -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"nope","messages":[]}')
+check "unknown model -> 404 on Basalt port" test "$code404" = 404
+check "eject via llama.cpp unload" has "$(curl -s -X POST -H "$BAUTH" $B/models/unload -H 'Content-Type: application/json' -d '{"model":"deepseek"}')" '"success":true'
+check "  model now unloaded"       has "$(curl -s -H "$BAUTH" $B/v1/models)" '"status":{"value":"unloaded"}'
+check "  suspend pending"          has "$(curl -s -H "$AUTH" $P/proxy/status)" '"eject_suspend_in_secs":[0-9]'
+check "PC suspended after eject"   waitfor 10 "has \"\$(pc)\" '\"awake\":false'"
+check "basalt still listed while asleep" has "$(curl -s -H "$BAUTH" $B/v1/models)" '"id":"deepseek"'
+curl -s -H "$AUTH" -X POST "$P/proxy/wake?backend=basalt&model=deepseek" >/dev/null
+check "preheat loads through the router" waitfor 20 "has \"\$(curl -s -H \"\$AUTH\" $P/proxy/status)\" '\"ready_models\":\[\"deepseek\"\]'"
+check "/proxy/eject basalt"        has "$(curl -s -X POST -H "$AUTH" "$P/proxy/eject?backend=basalt&format=text")" '⏏️ deepseek ejected. AI PC sleeps in'
+check "  and the PC sleeps"        waitfor 10 "has \"\$(pc)\" '\"awake\":false'"
+kill $PB 2>/dev/null || true
 
 echo "All $pass checks passed."

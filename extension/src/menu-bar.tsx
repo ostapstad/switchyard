@@ -79,13 +79,20 @@ export default function Command() {
           )}
         </MenuBarExtra.Section>
       )}
-      {m && (m.strata.length > 0 || m.ollama.length > 0) && (
+      {m && (m.strata.length > 0 || m.basalt.length > 0 || m.ollama.length > 0) && (
         <MenuBarExtra.Section>
           <MenuBarExtra.Submenu title="Preheat" icon={Icon.Bolt}>
             {m.strata.length > 0 && (
               <MenuBarExtra.Section title="Strata">
                 {m.strata.map((id) => (
                   <ModelItem key={`s:${id}`} id={id} backend="strata" s={s} m={m} />
+                ))}
+              </MenuBarExtra.Section>
+            )}
+            {m.basalt.length > 0 && (
+              <MenuBarExtra.Section title="Basalt">
+                {m.basalt.map((id) => (
+                  <ModelItem key={`b:${id}`} id={id} backend="basalt" s={s} m={m} />
                 ))}
               </MenuBarExtra.Section>
             )}
@@ -98,11 +105,12 @@ export default function Command() {
             )}
           </MenuBarExtra.Submenu>
           <MenuBarExtra.Item title="Preheat Strata" icon={Icon.ComputerChip} onAction={() => hud(() => wake({ backend: "strata" }))} />
+          <MenuBarExtra.Item title="Preheat Basalt" icon={Icon.Mountain} onAction={() => hud(() => wake({ backend: "basalt" }))} />
         </MenuBarExtra.Section>
       )}
       <MenuBarExtra.Section>
         {s && !s.host_up && <MenuBarExtra.Item title={`Wake ${hostName(s)}`} icon={Icon.Sun} onAction={() => hud(() => wake({ backend: "none" }))} />}
-        {s && (s.strata_loaded || s.ollama_loaded.length > 0) && (
+        {s && (s.strata_loaded || (s.basalt_loaded && s.basalt_loaded.length > 0) || s.ollama_loaded.length > 0) && (
           <MenuBarExtra.Item title="Eject All Models" icon={Icon.Eject} onAction={() => hud(() => ejectAll())} />
         )}
         {s && s.host_up && (s.keep_awake || sleepIn != null) && (
@@ -125,6 +133,7 @@ export default function Command() {
       <MenuBarExtra.Section>
         <MenuBarExtra.Item title="Status…" icon={Icon.Info} onAction={open("status")} />
         <MenuBarExtra.Item title="Strata Monitor…" icon={Icon.Gauge} onAction={open("monitor")} />
+        <MenuBarExtra.Item title="Basalt Monitor…" icon={Icon.Gauge} onAction={open("basalt-monitor")} />
         <MenuBarExtra.Item title="Strata Monitor in Terminal" icon={Icon.Terminal} onAction={() => hud(openMonitorInTerminal)} />
         <MenuBarExtra.Item title="Refresh Model Lists" icon={Icon.Repeat} onAction={() => hud(purge)} />
       </MenuBarExtra.Section>
@@ -132,10 +141,10 @@ export default function Command() {
   );
 }
 
-function ModelItem({ id, backend, s, m }: { id: string; backend: "strata" | "ollama"; s?: Status; m: Models }) {
+function ModelItem({ id, backend, s, m }: { id: string; backend: "strata" | "basalt" | "ollama"; s?: Status; m: Models }) {
   const state = modelState(s, id, backend);
   const mark = state === "ready" ? "● " : state === "loading" ? "◐ " : state === "running" ? "○ " : "";
-  const both = m.strata.includes(id) && m.ollama.includes(id);
+  const both = [m.strata, m.basalt, m.ollama].filter((l) => l.includes(id)).length > 1;
   return (
     <MenuBarExtra.Item
       title={`${mark}${title(m, id)}`}

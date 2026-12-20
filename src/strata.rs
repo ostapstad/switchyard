@@ -91,7 +91,7 @@ fn status_events(ctl: Ctl) -> Response {
 }
 
 /// `%XX` escapes in a URL path segment, decoded (invalid ones are kept as they are).
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -218,7 +218,7 @@ fn upstream_headers(ctl: &Ctl, headers: &HeaderMap) -> HeaderMap {
 /// Strata's own name wins. Returns whether anything changed, and the Think
 /// switch (Some(true) = on: a model default that turns thinking off must not
 /// override it).
-fn ollama_style(obj: &mut serde_json::Map<String, Value>, path: &str) -> (bool, Option<bool>) {
+pub(crate) fn ollama_style(obj: &mut serde_json::Map<String, Value>, path: &str) -> (bool, Option<bool>) {
     let chat = path.ends_with("/chat/completions");
     let mut changed = false;
     let mut think_on = None;
@@ -248,7 +248,7 @@ fn ollama_style(obj: &mut serde_json::Map<String, Value>, path: &str) -> (bool, 
 
 /// A model default that switches thinking off: `reasoning_effort` "none" (or
 /// another word for off), or `chat_template_kwargs.enable_thinking: false`.
-fn turns_thinking_off(key: &str, v: &Value) -> bool {
+pub(crate) fn turns_thinking_off(key: &str, v: &Value) -> bool {
     match key {
         "reasoning_effort" => {
             v == &Value::Bool(false)

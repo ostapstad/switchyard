@@ -2,7 +2,7 @@
 
 **Let your AI PC sleep. Wake it only when you chat.**
 
-switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) and a separate GPU machine running [Ollama](https://ollama.com) and/or Strata. Open WebUI keeps showing your models while that PC is suspended. Your first message wakes it over Wake-on-LAN, starts the right model server, loads the model and answers, with every step shown live in the chat. When nothing has been used for a while, or you press **Eject**, the PC goes back to sleep.
+switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) and a separate GPU machine running [Ollama](https://ollama.com), Strata and/or Basalt. Open WebUI keeps showing your models while that PC is suspended. Your first message wakes it over Wake-on-LAN, starts the right model server, loads the model and answers, with every step shown live in the chat. When nothing has been used for a while, or you press **Eject**, the PC goes back to sleep.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2021-orange.svg)
@@ -11,13 +11,13 @@ switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) a
 ```
                             ┌──────────────── server (always on) ────────────────┐
  Open WebUI ─(Ollama API)──▶│ :11434 ┐                                           │
- Open WebUI ─(OpenAI API)──▶│ :8090  ┴─ switchyard ── cached model lists         │
+ Open WebUI ─(OpenAI API)──▶│ :8090/:8091 ┴─ switchyard ── cached model lists    │
  Shortcuts / curl ─────────▶│ /proxy/*  (API key)          wake / sleep logic    │
                             └───────────────┬───────────────────────┬────────────┘
                               Wake-on-LAN (MAC)          SSH: start/stop, suspend
                                             ▼                       ▼
                             ┌──────────────── AI PC (sleeps) ────────────────────┐
-                            │ Ollama :11434 (systemd)   Strata :8080 (presets)   │
+                            │ Ollama :11434  Strata :8080 (presets)  Basalt :8080 (router) │
                             └────────────────────────────────────────────────────┘
 ```
 
@@ -49,6 +49,7 @@ switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) a
 
 - 💤 **Models stay listed while the PC sleeps.** Ollama's models and their details, and your Strata presets, are cached on disk.
 - ⏰ **Wake on first use.** A chat sends a Wake-on-LAN packet, waits for the PC, starts Ollama or Strata over SSH, loads the model and answers.
+- 🪨 **Basalt models too.** Like Strata's, they are found by themselves: the proxy reads Basalt's config file on the PC, Basalt's router swaps models in as requests name them, and the proxy adds the same wake, eject and keep-alive handling on its own port (`:8091`).
 - 🧩 **Your `strata launch` presets are your models.** The proxy reads them from the PC, with their API keys, and lists each one under its name (spaces become dashes in the id, which Open WebUI requires: `Big 128K` is listed as `Big-128K`, shown as `Big 128K`). Picking another one in Open WebUI switches Strata to it. Nothing about Strata models or keys goes in the config.
 - 🔁 **One GPU, two backends.** Ollama and Strata never run at the same time (except next to small embedding models and model downloads); the proxy stops one before starting the other.
 - 💬 **Live progress in the chat.** Whatever a message waits for (the wake, a backend switch, a model load, a sleep in progress) appears as "thinking" text with a counter, followed by the answer.
@@ -66,12 +67,12 @@ switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) a
 | When… | the proxy… |
 |---|---|
 | Open WebUI lists models | answers from its cache on both ports. Never wakes the PC. |
-| the PC wakes (and every 10 min while it's awake) | reads the Strata setup over SSH: the `strata launch` presets and each model's run config (the id its server reports, its API key). |
+| the PC wakes (and every 10 min while it's awake) | reads the Strata setup over SSH: the `strata launch` presets and each model's run config (the id its server reports, its API key). It also reads Basalt's config file and key file the same way. |
 | you send the first message | wakes the PC (Wake-on-LAN, then waits for SSH), stops the other backend, starts this one, loads the model, then forwards your message unchanged. |
-| you pick another Strata preset | stops the running one and starts the new one. |
+| you pick another Strata preset | stops the running one and starts the new one. A Basalt model is picked by Basalt's own router (one reload inside the same server). |
 | an Ollama chat asks for another context size (`num_ctx`) | reloads the model with it, shown as a step. |
 | Ollama gets an embedding request or a model download while Strata runs | starts Ollama next to Strata instead of stopping it. |
-| you press **Eject** | ejects the model (Strata also frees its GPU memory and keeps running), then suspends the PC after `eject_grace_secs` unless something new arrives. |
+| you press **Eject** | ejects the model (Strata and Basalt also free their GPU memory and keep running), then suspends the PC after `eject_grace_secs` unless something new arrives. |
 | nothing is loaded for `idle_shutdown_secs` | stops Ollama and Strata and suspends the PC (only if the proxy woke it). |
 | keep-awake is on (`/proxy/keep-awake`) | neither countdown fires: no idle suspend, no eject fuse. A pending eject sleep is cancelled at once. |
 | a Strata model is unused for `idle_unload_secs` | treats it as ejected, which starts the idle timer. |
@@ -105,7 +106,7 @@ Ready.
 |---|---|
 | PC asleep | `💤 Waking the AI PC (Wake-on-LAN)…` |
 | Other backend running | `Stopping Ollama…` / `Stopping Strata…` |
-| Service not running | `Starting Ollama…` / `Starting Strata (<model>)…`, with its newest log line every 10 s |
+| Service not running | `Starting Ollama…` / `Starting Strata (<model>)…` / `Starting Basalt`, with its newest log line every 10 s |
 | Another Strata preset running | `🔁 Switching Strata model: <old> → <new>`, then the stop and start |
 | Ollama model not loaded, or with another context | `Loading <model> (context 32768)…` / `Reloading <model> with context 32768 (was 16384)…` |
 | Strata's model unloaded (after an eject, its own idle unload) | `Loading <model> into memory…` |
@@ -123,7 +124,7 @@ Progress needs a **streaming** request, which is Open WebUI's default. It covers
 
 ## Requirements
 
-- **AI PC**: Linux with systemd; Wake-on-LAN enabled in the BIOS/UEFI and on the network card; an SSH server; Ollama and/or Strata 0.2.3 or newer (the Terminal: `strata launch`).
+- **AI PC**: Linux with systemd; Wake-on-LAN enabled in the BIOS/UEFI and on the network card; an SSH server; Ollama, Strata 0.2.3 or newer (the Terminal: `strata launch`) and/or Basalt (a Blackwell build, or a fork for your card).
 - **Server**: always on, with Docker and Docker Compose, in the **same LAN** as the PC (Wake-on-LAN broadcasts don't cross routers).
 - **Open WebUI**: a current version whose OpenAI connections have the **Provider** option.
 
@@ -169,6 +170,8 @@ strata launch --list-presets           # what the proxy will find
 
 That's all the proxy needs: it finds the presets, and the API key `strata launch` made for each one, over SSH. A preset with Access "This computer only" or "Cloudflare tunnel" serves on the PC only and is left out (the proxy log says so).
 
+**Basalt** (skip if you only use Ollama/Strata): build or unpack Basalt (see its docs) into a folder — the examples below use `~/Projects/Basalt-Ampere` — and put your packs and a `basalt_config.json` there. One server lists every model in that file and swaps between them (`max-loaded-models` defaults to 1); the proxy reads that file on each wake and manages the server as a transient systemd user unit (`switchyard-basalt`), so nothing else needs installing on the PC. Start it once by hand to check it works (`./bin/basalt serve --config basalt_config.json`, then stop it); the proxy starts it from then on. If your Basalt needs an API key, set `[basalt] api_key_file` (the proxy passes `--api-key-file` at start and reads the same file on discovery to send the key upstream). Basalt's `host` must answer the proxy (use `0.0.0.0` with a key, and the PC's port in `[basalt] url`; the default `8080` is Strata's port too — the proxy tells the servers apart, and the backends are exclusive anyway).
+
 **Passwordless sudo** for the commands the proxy runs (`sudo visudo -f /etc/sudoers.d/switchyard`, replace `YOUR_USER`; see [`contrib/sudoers-switchyard`](contrib/sudoers-switchyard)):
 
 ```
@@ -210,6 +213,9 @@ ssh_key = "/ssh/id_ed25519"
 
 [strata]
 client_api_key = "<openssl rand -hex 32>"     # Open WebUI's Strata connection sends this
+
+[basalt]
+client_api_key = "<openssl rand -hex 32>"     # Open WebUI's Basalt connection sends this
 ```
 
 Everything else has defaults; see [Configuration](#configuration).
@@ -257,9 +263,10 @@ Admin Panel → Settings → **Connections**:
 |---|---|
 | **Ollama API** | URL `http://<server-ip>:11434` (Key: `[ollama] client_api_key`, if you set one) |
 | **OpenAI API** (Strata) | URL `http://<server-ip>:8090/v1`, Auth **Bearer** with `[strata] client_api_key`, API type **Chat Completions**, Advanced → **Provider: llama.cpp** |
+| **OpenAI API** (Basalt) | URL `http://<server-ip>:8091/v1`, Auth **Bearer** with `[basalt] client_api_key`, API type **Chat Completions**, Advanced → **Provider: llama.cpp** |
 
 - **Remove any direct connection to the PC's Ollama or Strata.** Otherwise models appear twice, and that copy bypasses the proxy.
-- **Provider: llama.cpp** gives Strata's models the Loaded indicator, Eject and Load. With "Default", ejecting fails.
+- **Provider: llama.cpp** gives Strata's and Basalt's models the Loaded indicator, Eject and Load. With "Default", ejecting fails.
 - **Raise Open WebUI's timeout:** a cold start can take minutes. Set `AIOHTTP_CLIENT_TIMEOUT=1800` on the Open WebUI container.
 - **Open WebUI in Docker on the same server:** use the server's LAN IP, or `host.docker.internal` with `extra_hosts: ["host.docker.internal:host-gateway"]`.
 
@@ -350,6 +357,27 @@ params = { temperature = 0.6, top_p = 0.95, top_k = 20 }
 idle_unload_secs = 3600
 ```
 
+#### `[basalt]`
+
+One Basalt server (a router) on the PC; its models come from its own config file, like Strata's presets.
+
+| Option | Default | Description |
+|---|---|---|
+| `enabled` | `true` | Serve Basalt. `false` (not installed): its models aren't listed and it's never started. |
+| `listen` | `"0.0.0.0:8091"` | The proxy's OpenAI-compatible port for Basalt. |
+| `url` | `http://<host>:8080` | Basalt on the PC: the port in its config file. The proxy tells Basalt and Strata apart on a shared port. |
+| `client_api_key` | unset | Key Open WebUI's Basalt connection must send (`Authorization: Bearer` or `x-api-key`). Set it whenever Basalt has an API key: the proxy adds that key for every caller. |
+| `cli` | `"~/Projects/Basalt-Ampere/bin/basalt"` | The `basalt` binary on the PC. |
+| `config_path` | `"~/Projects/Basalt-Ampere/basalt_config.json"` | Basalt's config file on the PC; its `models` are read on each wake. |
+| `api_key_file` | unset | A file on the PC with Basalt's `--api-key-file` key (one line). The proxy passes it at start and reads it on discovery. |
+| `auto_discover` | `true` | List every model in Basalt's config file as a model. `false`: only `[[basalt.models]]`. |
+| `start_cmd` / `stop_cmd` | unset | Overrides. By default the proxy starts Basalt as a transient systemd user unit (`switchyard-basalt`: `systemd-run --user … bin/basalt serve --config …`) and stops it with `systemctl --user stop`. |
+| `ready_timeout_secs` | `900` | Limit for starting Basalt and loading a model through its router. |
+| `idle_unload_secs` | `1800` | Treat the loaded model(s) as ejected after this long without requests. A request's `keep_alive` overrides it. |
+| `unload_on_eject` | `true` | On an eject, ask Basalt to unload (`POST /v1/unload`); the server keeps running. |
+| `drop_params` | `[]` | Request fields removed before forwarding. |
+| `models` | `[]` | Optional `[[basalt.models]]` entries: `id` (the alias, spaces become `-`), `params`, `idle_unload_secs`. They override the discovered entry of the same alias. Their sampling defaults belong in Basalt's config file. |
+
 ### `[power]`
 
 | Option | Default | Description |
@@ -382,9 +410,9 @@ Options that no longer exist (`[strata] api_key`, `single_api_key`, `profile`, `
 
 ## Using it from Open WebUI
 
-**Models.** Ollama's models appear on the Ollama connection, your Strata presets (by name) on the OpenAI connection, both while the PC sleeps. The Loaded indicator shows what is in memory. A new Strata preset appears after the PC's next wake (or at once with [`/proxy/purge?backend=strata`](#control-api-and-curl)); a new Ollama model is pulled as usual (Admin → Settings → Models → Manage), waking the PC with its progress in the download box. Strata has no download API: its download button answers with what to do instead.
+**Models.** Ollama's models appear on the Ollama connection, your Strata presets (by name) and your Basalt models on their OpenAI connections, all while the PC sleeps. The Loaded indicator shows what is in memory. A new Strata preset appears after the PC's next wake (or at once with [`/proxy/purge?backend=strata`](#control-api-and-curl)); a new Ollama model is pulled as usual (Admin → Settings → Models → Manage), waking the PC with its progress in the download box. Strata has no download API: its download button answers with what to do instead.
 
-**Eject** on a Strata model frees its GPU memory; Eject on an Ollama model unloads it. Either way, with nothing left loaded, the PC sleeps after the grace period. **Load** on a Strata model wakes the PC and starts it.
+**Eject** on a Strata or Basalt model frees its GPU memory; Eject on an Ollama model unloads it. Either way, with nothing left loaded, the PC sleeps after the grace period. **Load** on a Strata model wakes the PC and starts it.
 
 **Parameters** you set in Open WebUI (per model or per chat) reach the backend unchanged: temperature, top-k/p, min-p, penalties, seed, stop, max tokens, JSON format, logit bias, reasoning effort, tools, custom parameters. Details per backend:
 
@@ -396,6 +424,8 @@ Options that no longer exist (`[strata] api_key`, `single_api_key`, `profile`, `
 | Model defaults | the Modelfile | `[[strata.models]] params`; Open WebUI's values win, and Think on beats a default that turns thinking off |
 | Model details | `/api/show`, cached | Strata's own: context size, image input, aliases, image model (each preset keeps its own) |
 | Continue | as usual | Strata has no continuation: Continue starts a new reply |
+
+Basalt behaves like Strata for parameters: `keep_alive` is applied by the proxy, `think`/`num_predict` are translated, and sampling defaults live in Basalt's config file (entries' own values) rather than the proxy. (A `[[basalt.models]] params` entry still fills gaps when set.)
 
 Custom connection headers, Open WebUI's user-info headers and cookies are passed on; the proxy's own client keys never are.
 
@@ -449,6 +479,7 @@ curl -s -X POST -H "$AUTH" "$URL/proxy/wake?model=Big-128K&format=text"         
 curl -s -X POST -H "$AUTH" "$URL/proxy/wake?model=qwen3.6:35b-a3b&format=text"       # an Ollama model
 curl -s -X POST -H "$AUTH" "$URL/proxy/wake?model=qwen3.6:35b-a3b&num_ctx=65536&format=text"   # with a context size
 curl -s -X POST -H "$AUTH" "$URL/proxy/wake?backend=strata&format=text"              # Strata, the running or first preset
+curl -s -X POST -H "$AUTH" "$URL/proxy/wake?backend=basalt&model=qwen4&format=text"     # a Basalt model (its router loads it)
 curl -s -X POST -H "$AUTH" "$URL/proxy/wake?backend=ollama&format=text"              # Ollama, no model loaded
 curl -s -X POST -H "$AUTH" "$URL/proxy/wake?backend=ollama&model=<name>&format=text" # a name both backends have
 ```
@@ -470,6 +501,7 @@ echo "$M is ready"
 
 ```bash
 curl -s -X POST -H "$AUTH" "$URL/proxy/eject?backend=strata&format=text"               # whatever Strata model is loaded
+curl -s -X POST -H "$AUTH" "$URL/proxy/eject?backend=basalt&format=text"               # whatever Basalt model is loaded
 curl -s -X POST -H "$AUTH" "$URL/proxy/eject?backend=strata&model=Coder&format=text"   # only if that one is loaded
 curl -s -X POST -H "$AUTH" "$URL/proxy/eject?backend=ollama&format=text"               # every loaded Ollama model
 curl -s -X POST -H "$AUTH" "$URL/proxy/eject?backend=ollama&model=qwen3.6:35b-a3b&format=text"   # one of them
@@ -493,11 +525,13 @@ A backend that runs is read again at once; the other's models come back the next
 
 | Command | What it does |
 |---|---|
-| **Preheat Model** | Your Strata presets and Ollama models in a searchable list, filterable by backend, tagged *Loaded*, *Loading…* or *Running*. ↵ preheats; ⌘↵ preheats and counts until the model answers (or says why its start failed); ⌘K picks an Ollama context size; ⌘E ejects (Strata or Ollama). |
+| **Preheat Model** | Your Strata presets, Basalt models and Ollama models in a searchable list, filterable by backend, tagged *Loaded*, *Loading…* or *Running*. ↵ preheats; ⌘↵ preheats and counts until the model answers (or says why its start failed); ⌘K picks an Ollama context size; ⌘E ejects (Strata or Ollama). |
 | **Host Status** | The proxy's status, live: the PC, Strata, Ollama, what's ready, when the PC sleeps, the last error. Actions to preheat, wake, eject, sleep (asks first) and open the monitor. |
 | **Strata Monitor** | Strata's monitor (`strata monitor --once`, over SSH), refreshed every 3 s inside the launcher. ⌘T opens the full interactive monitor in Terminal. |
+| **Basalt Monitor** | Basalt's metrics through the proxy (loaded model, tok/s), refreshed every 3 s. |
 | **Menu Bar** | Open WebUI's logo in the menu bar, with what's loaded (or happening) as its title, and a menu with the status, a **Preheat** submenu of every model, and the actions. While a sleep countdown is running it offers **Cancel sleep countdown** (and **Resume sleep countdown** once cancelled). Refreshes every 30 s and whenever you open it. |
 | **Preheat Strata** | One step: starts Strata with the running preset, or else the first one. |
+| **Preheat Basalt** | One step: starts Basalt and loads its loaded or first model. |
 | **Preheat Model by Name** | Type a model, optionally an Ollama context (`64k`, `65536`). |
 | **Wake Host**, **Sleep Host**, **Eject All Models** (Strata's and Ollama's), **Refresh Model Lists** | One step each; the proxy's reply appears as a short message. |
 | **Strata Monitor in Terminal** | Wakes the PC if needed, then opens `strata monitor` in a new window of your terminal app. |
@@ -833,13 +867,14 @@ Long cold starts are fine: Caddy has no response timeout, and the progress keeps
 | `POST /api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Wake, start, load (with the request's `options` and `keep_alive`), forward unchanged. An empty request with `keep_alive: 0` is an eject. Streaming chats and generations get the progress first (`thinking`); errors then arrive in the stream as `{"error": "…"}`. |
 | other `/api/*` (pull, push, create, copy, delete, blobs) | Changing calls wake the PC and start Ollama; streamed pull/push/create show the wake as `{"status": …}` lines. Reading calls are answered only while Ollama runs. The model list refreshes after a change. |
 | `GET /v1/models`, `/v1/models/{id}`, `POST /v1/*` | Ollama's OpenAI-compatible API, with the same wake logic. |
-| `GET /proxy/status` | State: `pc_name`, `host_up`, `phase`, `ollama_up`, `ollama_loaded`, `strata_up`, `strata_loaded`, `strata_running`, `strata_loading`, `strata_loading_model`, `strata_ready`, `ready_models`, `strata_keep_alive`, `idle_for_secs`, `suspend_in_secs`, `eject_suspend_in_secs`, `keep_awake`, `woken_by_proxy`, `inflight`, `last_error`, `error_count`, `cached_models`, `message`. |
-| `GET /proxy/models` | `{"strata": [...], "ollama": [...], "all": [...], "names": {id: name}}` (`names`: presets shown under another name than their id). |
-| `POST /proxy/wake?[model=…][&backend=ollama\|strata\|none][&num_ctx=N]` | Wake and preheat in the background. Unknown models and disabled backends are refused at once. |
-| `POST /proxy/eject?backend=strata\|ollama[&model=…]` | Eject the Strata model (with `model`: only if that one is loaded), or Ollama's loaded models (with `model`: that one). Says so when nothing was loaded. `backend` defaults to `strata`. |
+| `GET /proxy/status` | State: `pc_name`, `host_up`, `phase`, `ollama_up`, `ollama_loaded`, `strata_up`, `strata_loaded`, `strata_running`, `strata_loading`, `strata_loading_model`, `strata_ready`, `basalt_up`, `basalt_loaded`, `basalt_loading`, `basalt_loading_model`, `basalt_ready`, `ready_models`, `strata_keep_alive`, `idle_for_secs`, `suspend_in_secs`, `eject_suspend_in_secs`, `keep_awake`, `woken_by_proxy`, `inflight`, `last_error`, `error_count`, `cached_models` (`ollama`, `strata`, `basalt`), `message`. |
+| `GET /proxy/models` | `{"strata": [...], "basalt": [...], "ollama": [...], "all": [...], "names": {id: name}}` (`names`: presets shown under another name than their id). |
+| `POST /proxy/wake?[model=…][&backend=ollama\|strata\|basalt\|none][&num_ctx=N]` | Wake and preheat in the background. Unknown models and disabled backends are refused at once. |
+| `POST /proxy/eject?backend=strata\|basalt\|ollama[&model=…]` | Eject the Strata/Basalt model (with `model`: only if that one is loaded), or Ollama's loaded models (with `model`: that one). Says so when nothing was loaded. `backend` defaults to `strata`. |
 | `POST /proxy/sleep` | Stop the services and suspend now. |
 | `POST /proxy/keep-awake[?on=false]` | Cancel the sleep countdown: while on, neither the idle suspend nor an eject's grace suspend fires (a pending eject sleep is cancelled at once). `on=false` resumes the countdown with a fresh idle timer. Refused while the PC is asleep or already suspending. |
-| `POST /proxy/purge[?backend=ollama\|strata]` | Forget the cached model lists; a running backend (and, for Strata, the presets) is read again at once. |
+| `POST /proxy/purge[?backend=ollama\|strata\|basalt]` | Forget the cached model lists; a running backend (and, for Strata/Basalt, the presets/models) is read again at once. |
+| `GET /proxy/basalt-metrics` | Basalt's own `/metrics` through the proxy (`{"metrics": …}`). Only while Basalt runs; never wakes the PC. |
 
 All `/proxy/*` calls accept `format=text`.
 
@@ -854,6 +889,10 @@ All `/proxy/*` calls accept `format=text`.
 | other `POST` (chat/completions, responses, messages, images, …) | Wake, start or switch, load, then forward with the model's key: unchanged, except `keep_alive` (applied by the proxy), `think`/`num_predict` (translated), `drop_params` (removed) and the model's `params` (filling gaps). Strata's `503`s are waited out. Unknown models get `404`; an alias or the image model counts as its model. Streaming chat completions get the progress first (`delta.reasoning_content`). |
 | `POST`/`DELETE /models` | `501`: Strata models are installed on the PC with `strata launch`. |
 | other `GET`, `HEAD`, `OPTIONS` | Forwarded while Strata runs (one attempt); `503` while the PC sleeps. |
+
+### Basalt port (`:8091`)
+
+Like the Strata port, for Basalt's router: the models (from its config file on the PC, then `[[basalt.models]]`) with llama.cpp-style `loaded`/`status.value`, `/models/sse`, Load (`POST /v1/load` through the router) and Eject (`POST /v1/unload`), and every other request waking, starting and forwarding unchanged (except `keep_alive`, `think`/`num_predict` translation and `drop_params`). Picking another model needs no restart — Basalt swaps inside its server while requests wait. Unknown models get `404`. Model downloads/deletes answer `501` (edit Basalt's config file on the PC). Its Anthropic API (`/v1/messages`) passes through like Strata's.
 
 ---
 
@@ -929,6 +968,12 @@ Open WebUI doesn't accept spaces in model ids, so a preset called `Big 128K` is 
 </details>
 
 <details>
+<summary><b>A Basalt model doesn't appear, or Basalt won't start</b></summary>
+
+The proxy log says why (`Basalt model not usable: …`). The common causes: Basalt's config file is not at `[basalt] config_path` (or its `server.port` differs from `[basalt] url` — the log names both); the transient unit failed to start (watch it: `systemctl --user status switchyard-basalt` and `journalctl --user -u switchyard-basalt` on the PC); or the binary needs its folder (the default start command `cd`s there first). `could not read the Basalt setup` means the config (or key file) couldn't be read over SSH. Re-read at once with `POST /proxy/purge?backend=basalt`.
+</details>
+
+<details>
 <summary><b><code>Provider "default" does not support model unloading</code></b></summary>
 
 Set the Strata connection's **Provider** to **llama.cpp** (Connections → gear → Advanced), save and reload the page.
@@ -980,7 +1025,7 @@ cargo build && tests/e2e.sh      # end-to-end, against a simulated PC
 (cd extension && npm install && npm run build) && tests/extension.sh   # the extension's commands, against the same
 ```
 
-`tests/mock_pc.py` simulates the PC on localhost: a Wake-on-LAN listener, an SSH port that only opens while it's "awake", Ollama, and Strata 0.2 (profiles, `/health`, `/v1/load`, `/v1/unload`, `503`s, aliases, an image model, per-profile keys). `tests/fakebin/` holds a fake `strata` Terminal (`runtime`, `launch --list-presets`, `profile list`, with run configs the test writes) and fake `systemctl`, `journalctl` and `ss`.
+`tests/mock_pc.py` simulates the PC on localhost: a Wake-on-LAN listener, an SSH port that only opens while it's "awake", Ollama, Strata 0.2 (profiles, `/health`, `/v1/load`, `/v1/unload`, `503`s, aliases, an image model, per-profile keys) and Basalt (a router with keyed `/v1/models`, `/v1/load|unload`, `/metrics`). `tests/fakebin/` holds a fake `strata` Terminal (`runtime`, `launch --list-presets`, `profile list`, with run configs the test writes) and fake `systemctl`, `journalctl` and `ss`.
 
 `tests/e2e.sh` (about 380 checks) walks through waking, chatting, switching backends and Strata presets, loading, ejecting and suspending; external sleeps and wakes, network blips and clients leaving mid-wake; progress in every situation; failing starts, wrong keys, unreachable addresses, Strata's host check and `503`s; Ollama context sizes, embeddings and downloads; Open WebUI's parameters on both backends; aliases and model details; presets found on the PC with their keys (also after a proxy restart or a switch by hand); the model cache; answers cut off or let finish on a switch; backends stopped behind the proxy's back; the API keys on every port; and refused old config options.
 
@@ -988,9 +1033,10 @@ cargo build && tests/e2e.sh      # end-to-end, against a simulated PC
 src/
   main.rs        listeners and shutdown
   config.rs      the TOML config
-  controller.rs  state, wake, start/stop/switch, load, idle and eject suspend, the Strata setup
+  controller.rs  state, wake, start/stop/switch, load, idle and eject suspend, the Strata and Basalt setups
   api.rs         Ollama API, Ollama's /v1, the /proxy/* control API
   strata.rs      the Strata port: OpenAI passthrough and llama.cpp-style model API
+  basalt.rs      the Basalt port: OpenAI passthrough and llama.cpp-style model API
   wol.rs         magic packets
   remote.rs      commands over SSH
 contrib/         sudoers example
@@ -1039,7 +1085,7 @@ Contributions are welcome; please run both test suites first.
 
 ## Limitations
 
-- **One GPU, one model at a time.** With `exclusive_backends`, a switch to the other backend (or another Strata preset) interrupts its running answers unless `finish_answers_before_switch` is on. Every Strata model serves on the same port.
+- **One GPU, one model at a time.** With `exclusive_backends`, a switch to the other backend (or another Strata preset) interrupts its running answers unless `finish_answers_before_switch` is on. Every Strata model serves on the same port; Basalt's router swaps its own models (its other models wait in queue).
 - **The wake happens on the first message,** not when you pick a model; Open WebUI doesn't tell backends about the selection.
 - **Strata models are installed on the PC** (`strata launch`), not downloaded from Open WebUI; a preset's context size is set there.
 - **The Responses API gets no progress text** on the Strata connection; use Chat Completions.
@@ -1050,4 +1096,4 @@ Contributions are welcome; please run both test suites first.
 
 ## License
 
-[MIT](LICENSE). Not affiliated with Open WebUI, Ollama, Strata or Qwen.
+[MIT](LICENSE). Not affiliated with Open WebUI, Ollama, Strata, Basalt or Qwen.

@@ -127,6 +127,9 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   h = await runNoView("preheat-strata");
   check("Preheat Strata", /Strata/.test(h) && !h.startsWith("❌"), h);
   check("  Strata gets ready", await waitFor(async () => (await status()).strata_ready, 30000));
+  h = await runNoView("preheat-basalt");
+  check("Preheat Basalt", /Basalt/.test(h) && !h.startsWith("❌"), h);
+  check("  Basalt gets ready", await waitFor(async () => (await status()).basalt_ready === true, 30000));
   h = await runNoView("preheat-named", { arguments: { model: "qwen3.8-flash-next-coder:latest", context: "64k" } });
   check("Preheat by name: Ollama with 64k context", /Ollama with qwen3.8-flash-next-coder:latest \(context 65536\)/.test(h), h);
   check("  it gets loaded", await waitFor(async () => (await status()).ready_models.includes("qwen3.8-flash-next-coder:latest"), 30000));
@@ -157,6 +160,24 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   })();
   check("Eject an Ollama model from the list", /success: ⏏️ qwen3.8-flash-next-coder:latest ejected/.test(toastText(ts)), toastText(ts));
   check("  no longer tagged Loaded", await settle(r, () => !ollamaItem()?.props.accessories?.length, 8000), ollamaItem()?.props.accessories);
+  const bItem = () => all(r, "List.Item").find((i) => i.props.title === "qwen4");
+  check("  the Basalt model is listed", !!bItem(), all(r, "List.Item").map((i) => i.props.title));
+  ts = await (async () => {
+    const a = bItem().findAll((n) => n.type === "x-Action" && n.props.title === "Preheat")[0];
+    const n = log.toasts.length;
+    await TR.act(async () => { await a.props.onAction(); });
+    return log.toasts.slice(n);
+  })();
+  check("Preheat Basalt from the list", /success/.test(toastText(ts)), toastText(ts));
+  check("  Basalt loaded", await waitFor(async () => ((await status()).basalt_loaded || []).includes("qwen4"), 30000));
+  check("  tagged Loaded", await settle(r, () => bItem()?.props.accessories?.[0]?.tag?.value === "Loaded", 8000), bItem()?.props.accessories);
+  ts = await (async () => {
+    const a = bItem().findAll((n) => n.type === "x-Action" && n.props.title === "Eject")[0];
+    const n = log.toasts.length;
+    await TR.act(async () => { await a.props.onAction(); });
+    return log.toasts.slice(n);
+  })();
+  check("Eject Basalt from the list", /success/.test(toastText(ts)), toastText(ts));
   const sItem = () => all(r, "List.Item").find((i) => i.props.title === "qwen3.8-flash-next-coder");
   ts = await (async () => {
     const a = sItem().findAll((n) => n.props.title === "Preheat and Wait Until Ready")[0];
@@ -196,7 +217,7 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   r = await render("status");
   check("shows the status", await settle(r, () => /AI PC is awake/.test(r.root.findByType("x-Detail").props.markdown)), r.root.findByType("x-Detail").props.markdown);
   const labels = () => all(r, "Detail.Metadata.Label").map((l) => `${l.props.title}=${l.props.text}`);
-  check("  metadata: Strata, Ollama, ready models", labels().some((l) => l.startsWith("Strata=")) && labels().some((l) => l.startsWith("Ollama=")), labels());
+  check("  metadata: Strata, Basalt, Ollama, ready models", labels().some((l) => l.startsWith("Strata=")) && labels().some((l) => l.startsWith("Basalt=")) && labels().some((l) => l.startsWith("Ollama=")), labels());
   check("  last error shown once", (r.root.findByType("x-Detail").props.markdown.match(/Last error/g) || []).length === 1, r.root.findByType("x-Detail").props.markdown);
   check("  Strata Monitor pushes the monitor", !!action(r, "Strata Monitor")?.props.target);
   ts = await press(r, "Sleep AI PC");
@@ -263,8 +284,9 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   check("  status lines", items.some((t) => /AI PC is awake/.test(t)), items);
   check("  an error at most once, no log lines", items.filter((t) => /Last error/.test(t)).length <= 1 && !items.some((t) => t.startsWith("│")), items);
   check("  Preheat submenu with models", items.some((t) => /qwen3\.8-flash-next-coder$/.test(t)) && items.some((t) => /qwen3\.8-flash-next-coder:latest/.test(t)), items);
+  check("  and the Basalt model", items.some((t) => /qwen4$/.test(t)), items);
   check("  the loaded model is marked", items.some((t) => t.startsWith("● ")), items);
-  check("  actions", ["Eject All Models", "Sleep AI PC", "Status…", "Strata Monitor…", "Strata Monitor in Terminal", "Refresh Model Lists", "Preheat Strata"].every((t) => items.includes(t)), items);
+  check("  actions", ["Eject All Models", "Sleep AI PC", "Status…", "Strata Monitor…", "Basalt Monitor…", "Strata Monitor in Terminal", "Refresh Model Lists", "Preheat Strata", "Preheat Basalt"].every((t) => items.includes(t)), items);
   // The countdown cancel/resume button: hidden while a model is loaded, on while keep-awake is on.
   check("  no countdown item while a model is loaded", !items.some((t) => /sleep countdown/.test(t)), items);
   await fetch(P + "/proxy/keep-awake", { method: "POST", headers: { Authorization: "Bearer " + KEY } });
@@ -282,6 +304,16 @@ const toastText = (ts) => ts.map((t) => t.history.join(" > ") + (t.message ? ` [
   check("  Eject from the menu: HUD", !!ejectAllItem && log.huds.length > hn && !log.huds[hn].startsWith("❌"), log.huds.slice(hn));
   await TR.act(async () => { await all(r, "MenuBarExtra.Item").find((i) => i.props.title === "Status…").props.onAction(); });
   check("  Status… opens the status command", log.launched.includes("status"));
+  r.unmount();
+
+  console.log("Basalt Monitor");
+  if (!((await status()).basalt_loaded || []).includes("qwen4")) {
+    h = await runNoView("preheat-basalt");
+    check("  Basalt loaded for the monitor", await waitFor(async () => ((await status()).basalt_loaded || []).includes("qwen4"), 30000), h);
+  }
+  r = await render("basalt-monitor");
+  check("shows Basalt metrics through the proxy", await settle(r, () => /41\.2/.test(r.root.findByType("x-Detail").props.markdown), 20000), r.root.findByType("x-Detail").props.markdown);
+  check("  loaded model named", /qwen4/.test(r.root.findByType("x-Detail").props.markdown), r.root.findByType("x-Detail").props.markdown);
   r.unmount();
 
   console.log("Strata Monitor in Terminal (no-view)");

@@ -68,6 +68,7 @@ fn control_router(ctl: Ctl) -> Router<Ctl> {
         .route("/proxy/keep-awake", post(proxy_keep_awake))
         .route("/proxy/eject", post(proxy_eject))
         .route("/proxy/purge", post(proxy_purge))
+        .route("/proxy/basalt-metrics", get(proxy_basalt_metrics))
         .route_layer(axum::middleware::from_fn_with_state(ctl, require_control_key))
 }
 
@@ -679,6 +680,7 @@ fn backend_name(b: Backend) -> &'static str {
     match b {
         Backend::Ollama => "Ollama",
         Backend::Strata => "Strata",
+        Backend::Basalt => "Basalt",
     }
 }
 
@@ -729,6 +731,21 @@ fn status_message(ctl: &Controller, v: &Value) -> String {
                 "Strata: stopped".into()
             });
         }
+        if c.basalt.enabled {
+            let loaded: Vec<&str> = v["basalt_loaded"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            lines.push(if v["basalt_loading"].as_bool().unwrap_or(false) {
+                match v["basalt_loading_model"].as_str() {
+                    Some(m) => format!("Basalt: loading {m}…"),
+                    None => "Basalt: loading…".into(),
+                }
+            } else if !loaded.is_empty() {
+                format!("Basalt: {} loaded", loaded.join(", "))
+            } else if v["basalt_up"].as_bool().unwrap_or(false) {
+                "Basalt: running, no model loaded".into()
+            } else {
+                "Basalt: stopped".into()
+            });
+        }
         if v["keep_awake"].as_bool().unwrap_or(false) {
             lines.push("⏹ Keep-awake: won't auto-sleep".into());
         } else if let Some(s) = v["eject_suspend_in_secs"].as_u64() {
@@ -760,9 +777,10 @@ async fn proxy_models(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> 
         vec![]
     };
     let strata: Vec<String> = if ctl.cfg.strata.enabled { ctl.strata_ids() } else { vec![] };
-    let all: Vec<&String> = strata.iter().chain(ollama.iter()).collect();
+    let basalt: Vec<String> = if ctl.cfg.basalt.enabled { ctl.basalt_ids() } else { vec![] };
+    let all: Vec<&String> = strata.iter().chain(basalt.iter()).chain(ollama.iter()).collect();
     let mut msg = Vec::new();
-    for (name, list, on) in [("Ollama", &ollama, ctl.cfg.ollama.enabled), ("Strata", &strata, ctl.cfg.strata.enabled)] {
+    for (name, list, on) in [("Ollama", &ollama, ctl.cfg.ollama.enabled), ("Strata", &strata, ctl.cfg.strata.enabled), ("Basalt", &basalt, ctl.cfg.basalt.enabled)] {
         if on {
             msg.push(format!("{name}:"));
             if list.is_empty() {
@@ -772,11 +790,12 @@ async fn proxy_models(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> 
         }
     }
     // The names presets are shown under, where they differ from the id ("Big 128K" for "Big-128K").
-    let names: serde_json::Map<String, Value> =
+    let mut names: serde_json::Map<String, Value> =
         ctl.sc().models.iter().filter_map(|m| m.name.as_ref().map(|n| (m.id.clone(), json!(n)))).collect();
+    names.extend(ctl.bc().models.iter().filter_map(|m| m.name.as_ref().map(|n| (m.id.clone(), json!(n)))));
     reply(
         StatusCode::OK,
-        json!({ "ollama": ollama, "strata": strata, "all": all, "names": names }),
+        json!({ "ollama": ollama, "strata": strata, "basalt": basalt, "all": all, "names": names }),
         msg.join("\n"),
         q.text(),
     )
@@ -818,9 +837,11 @@ async fn proxy_wake(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Re
     }
     let backend = match (q.backend.as_deref(), q.model.as_deref()) {
         (Some("strata"), _) => Backend::Strata,
+        (Some("basalt"), _) => Backend::Basalt,
         (Some("ollama"), _) => Backend::Ollama,
-        // No backend given: a known Strata model goes to Strata, anything else to Ollama.
+        // No backend given: a known Strata/Basalt model goes to its backend, anything else to Ollama.
         (None, Some(m)) if ctl.is_strata_model(m) => Backend::Strata,
+        (None, Some(m)) if ctl.is_basalt_model(m) => Backend::Basalt,
         (None, Some(_)) if ctl.cfg.ollama.enabled => Backend::Ollama,
         (None, None) if ctl.cfg.ollama.enabled => Backend::Ollama,
         (None, _) => Backend::Strata,
@@ -828,7 +849,7 @@ async fn proxy_wake(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Re
             return reply(
                 StatusCode::BAD_REQUEST,
                 json!({ "error": format!("unknown backend '{other}'") }),
-                format!("❌ Unknown backend '{other}' (use ollama, strata or none)."),
+                format!("❌ Unknown backend '{other}' (use ollama, strata, basalt or none)."),
                 q.text(),
             )
         }
@@ -836,6 +857,7 @@ async fn proxy_wake(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Re
     let enabled = match backend {
         Backend::Ollama => ctl.cfg.ollama.enabled,
         Backend::Strata => ctl.cfg.strata.enabled,
+        Backend::Basalt => ctl.cfg.basalt.enabled,
     };
     if !enabled {
         let name = backend_name(backend);
@@ -870,13 +892,27 @@ async fn proxy_wake(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Re
             );
         }
     }
+    if let (Backend::Basalt, Some(m)) = (backend, q.model.as_deref()) {
+        if !ctl.is_basalt_model(m) {
+            let known = ctl.basalt_ids().join(", ");
+            let shown = if known.is_empty() { "(none found yet)".to_string() } else { known };
+            return reply(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("unknown Basalt model '{m}'"), "basalt": ctl.basalt_ids() }),
+                format!("❌ Unknown Basalt model '{m}'. Available: {shown}"),
+                q.text(),
+            );
+        }
+    }
     // An Ollama model is preheated the way its next chat will ask for it
     // (context size and other options from its last chat), so that chat doesn't reload it.
     // A Strata alias (or its image model) stands for the model it belongs to.
     let strata_model = q.model.as_deref().filter(|_| backend == Backend::Strata).map(|m| ctl.strata_canonical(m));
+    let basalt_model = q.model.as_deref().filter(|_| backend == Backend::Basalt).map(|m| ctl.basalt_canonical(m));
     let want = match (backend, q.model.as_deref()) {
         (Backend::Ollama, Some(m)) => ctl.preheat_want(m, q.num_ctx.filter(|n| *n > 0)),
         (Backend::Strata, _) => Want::model(strata_model.as_deref()),
+        (Backend::Basalt, _) => Want::model(basalt_model.as_deref()),
         _ => Want::model(q.model.as_deref()),
     };
     let what = match (&q.model, want.num_ctx()) {
@@ -918,11 +954,12 @@ async fn proxy_wake(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Re
 async fn proxy_eject(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Response {
     match q.backend.as_deref() {
         None | Some("strata") => eject_strata(ctl, q).await,
+        Some("basalt") => eject_basalt(ctl, q).await,
         Some("ollama") => eject_ollama(ctl, q).await,
         Some(other) => reply(
             StatusCode::BAD_REQUEST,
             json!({ "error": format!("unknown backend '{other}'") }),
-            format!("❌ Unknown backend '{other}' (use strata or ollama)."),
+            format!("❌ Unknown backend '{other}' (use strata, basalt or ollama)."),
             q.text(),
         ),
     }
@@ -965,6 +1002,31 @@ async fn eject_strata(ctl: Ctl, q: ControlQuery) -> Response {
     reply(StatusCode::OK, json!({ "status": "ejected", "backend": "strata" }), msg, q.text())
 }
 
+/// Eject Basalt's loaded model(s) (one of them with `model`).
+async fn eject_basalt(ctl: Ctl, q: ControlQuery) -> Response {
+    let model = q.model.as_deref().map(|m| ctl.basalt_canonical(m));
+    let targets: Vec<String> = ctl
+        .state()
+        .basalt_loaded
+        .iter()
+        .filter(|m| model.as_deref().is_none_or(|x| *m == x))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        let msg = match &model {
+            Some(m) => format!("{m} isn't loaded in Basalt: nothing ejected."),
+            None => "Basalt has no model loaded.".to_string(),
+        };
+        return reply(StatusCode::OK, json!({ "status": "not_loaded", "backend": "basalt" }), msg, q.text());
+    }
+    ctl.mark_basalt_unloaded(model.as_deref());
+    ctl.after_eject();
+    let msg = format!("⏏️ {} ejected.{}", targets.join(", "), after_eject_note(&ctl));
+    let ctl2 = ctl.clone();
+    tokio::spawn(async move { ctl2.basalt_unload_model(&targets).await });
+    reply(StatusCode::OK, json!({ "status": "ejected", "backend": "basalt", "models": targets }), msg, q.text())
+}
+
 /// Unload an Ollama model (all of them without `model`), as Open WebUI's Eject does.
 async fn eject_ollama(ctl: Ctl, q: ControlQuery) -> Response {
     let loaded: Vec<String> = {
@@ -1005,29 +1067,31 @@ async fn eject_ollama(ctl: Ctl, q: ControlQuery) -> Response {
     reply(StatusCode::OK, json!({ "status": "ejected", "backend": "ollama", "models": targets }), msg, q.text())
 }
 
-/// POST /proxy/purge[?backend=ollama|strata]: forget the cached model lists
-/// (both without `backend`). A backend that runs right now is read again at once;
+/// POST /proxy/purge[?backend=ollama|strata|basalt]: forget the cached model lists
+/// (all without `backend`). A backend that runs right now is read again at once;
 /// otherwise its models come back the next time it runs.
 async fn proxy_purge(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Response {
-    let (ollama, strata) = match q.backend.as_deref() {
-        None | Some("all") => (true, true),
-        Some("ollama") => (true, false),
-        Some("strata") => (false, true),
+    let (ollama, strata, basalt) = match q.backend.as_deref() {
+        None | Some("all") => (true, true, true),
+        Some("ollama") => (true, false, false),
+        Some("strata") => (false, true, false),
+        Some("basalt") => (false, false, true),
         Some(other) => {
             return reply(
                 StatusCode::BAD_REQUEST,
                 json!({ "error": format!("unknown backend '{other}'") }),
-                format!("❌ Unknown backend '{other}' (use ollama, strata or all)."),
+                format!("❌ Unknown backend '{other}' (use ollama, strata, basalt or all)."),
                 q.text(),
             )
         }
     };
-    let (o, s) = ctl.purge_cache(ollama, strata).await;
+    let (o, s, b) = ctl.purge_cache(ollama, strata, basalt).await;
     let mut lines = vec![];
     let st = ctl.state();
     for (name, on, n, up, now) in [
         ("Ollama", ollama, o, st.ollama_up && ctl.cfg.ollama.enabled, st.cache.ollama_models.len()),
         ("Strata", strata, s, st.strata_up && ctl.cfg.strata.enabled, st.cache.strata_models.len()),
+        ("Basalt", basalt, b, st.basalt_up && ctl.cfg.basalt.enabled, st.cache.basalt_models.len()),
     ] {
         if !on {
             continue;
@@ -1042,7 +1106,36 @@ async fn proxy_purge(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> R
     if strata && ctl.sc().models.iter().any(|m| !m.discovered) {
         lines.push("ℹ️ Strata models from [[strata.models]] stay listed (they come from the config).".into());
     }
-    reply(StatusCode::OK, json!({ "status": "purged", "ollama": o, "strata": s }), lines.join("\n"), q.text())
+    if basalt && ctl.bc().models.iter().any(|m| !m.discovered) {
+        lines.push("ℹ️ Basalt models from [[basalt.models]] stay listed (they come from the config).".into());
+    }
+    reply(StatusCode::OK, json!({ "status": "purged", "ollama": o, "strata": s, "basalt": b }), lines.join("\n"), q.text())
+}
+
+/// GET /proxy/basalt-metrics: Basalt's own /metrics (for the extension's monitor).
+/// Answers only while Basalt runs; never wakes the PC.
+async fn proxy_basalt_metrics(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Response {
+    if !ctl.cfg.basalt.enabled {
+        return reply(StatusCode::NOT_FOUND, json!({ "error": "Basalt is disabled in the proxy config" }), "❌ Basalt is disabled in the proxy config.".into(), q.text());
+    }
+    if !ctl.state().basalt_up {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "Basalt is not running" }), format!("Basalt is not running ({} may be asleep).", ctl.cfg.pc.name), q.text());
+    }
+    match ctl.basalt_metrics().await {
+        Ok(metrics) => {
+            let loaded = metrics.get("loaded_models").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let tok = metrics.pointer("/live/tok_s").and_then(Value::as_f64);
+            let msg = match tok {
+                Some(t) => format!("Basalt: {loaded} model(s) loaded, {t:.1} tok/s"),
+                None => format!("Basalt: {loaded} model(s) loaded"),
+            };
+            // `message` is the control API's own field; keep the metrics under `metrics`.
+            let mut wrapped = json!({ "metrics": metrics });
+            wrapped["message"] = json!(msg);
+            reply(StatusCode::OK, wrapped, msg, q.text())
+        }
+        Err(e) => reply(StatusCode::BAD_GATEWAY, json!({ "error": format!("{e:#}") }), format!("❌ Reading Basalt's metrics failed: {e:#}"), q.text()),
+    }
 }
 
 /// POST /proxy/sleep
@@ -1050,7 +1143,7 @@ async fn proxy_sleep(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> R
     if !ctl.state().host_up {
         return reply(StatusCode::OK, json!({ "status": "asleep" }), format!("💤 {} is already asleep.", ctl.cfg.pc.name), q.text());
     }
-    let msg = format!("😴 Stopping Ollama and Strata and putting {} to sleep.", ctl.cfg.pc.name);
+    let msg = format!("😴 Stopping Ollama, Strata and Basalt and putting {} to sleep.", ctl.cfg.pc.name);
     tokio::spawn(async move { ctl.suspend_now().await });
     reply(
         StatusCode::ACCEPTED,

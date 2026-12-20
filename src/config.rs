@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(default)]
     pub strata: StrataConfig,
     #[serde(default)]
+    pub basalt: BasaltConfig,
+    #[serde(default)]
     pub power: PowerConfig,
     #[serde(default)]
     pub ui: UiConfig,
@@ -290,6 +292,186 @@ impl StrataConfig {
     }
 }
 
+/// The transient systemd unit the default Basalt start command runs the server as.
+pub const BASALT_UNIT: &str = "switchyard-basalt";
+
+/// Quote a filesystem path for `sh`: a leading `~/` stays unquoted so the shell expands it.
+fn shell_word(s: &str) -> String {
+    fn quoted(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    match s.strip_prefix("~/") {
+        Some(rest) => format!("~/{}", quoted(rest)),
+        None => quoted(s),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BasaltConfig {
+    pub enabled: bool,
+    /// Where the proxy serves Basalt's OpenAI-compatible API. Add this as a
+    /// separate "OpenAI API" connection in Open WebUI: http://<server>:8091/v1
+    pub listen: String,
+    /// Basalt on the PC. Defaults to http://<pc.host>:8080 (the same port as
+    /// Strata's default: the backends are exclusive, and the proxy tells the
+    /// two servers apart by their /health fingerprints).
+    pub url: String,
+    /// Key clients (Open WebUI) must send to the proxy's Basalt port.
+    pub client_api_key: Option<String>,
+    /// The `basalt` binary on the PC (its `serve` command runs the server).
+    pub cli: String,
+    /// Basalt's own config file on the PC (`basalt_config.json`): the proxy
+    /// reads its `models` on each wake when `auto_discover` is on.
+    pub config_path: String,
+    /// A file on the PC holding Basalt's `--api-key-file` key (one line). The
+    /// proxy passes it to the server at start and reads it during discovery
+    /// to authenticate upstream. Unset: Basalt serves without a key.
+    pub api_key_file: Option<String>,
+    /// How to start Basalt. Empty: `systemd-run --user` a transient unit that
+    /// runs `cli serve --config config_path` (Basalt has no daemon of its own).
+    pub start_cmd: String,
+    /// How to stop Basalt. Empty: stop that transient unit.
+    pub stop_cmd: String,
+    /// List every model in Basalt's config file on the PC as a model.
+    pub auto_discover: bool,
+    /// Optional per-model settings for discovered (or configured) models.
+    pub models: Vec<BasaltModel>,
+    /// Limit for starting Basalt and loading a model through its router.
+    pub ready_timeout_secs: u64,
+    /// After this long without requests the proxy ejects the loaded model(s).
+    pub idle_unload_secs: u64,
+    /// On an eject, ask Basalt to unload (POST /v1/unload): VRAM is freed
+    /// while the server keeps running.
+    pub unload_on_eject: bool,
+    /// Request fields removed before forwarding.
+    pub drop_params: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BasaltModel {
+    /// The model's id in Open WebUI (its Basalt alias; spaces become "-").
+    pub id: String,
+    /// Default request parameters for this model (like a Strata model's).
+    #[serde(default)]
+    pub params: serde_json::Map<String, serde_json::Value>,
+    /// Overrides `[basalt] idle_unload_secs` for this model.
+    #[serde(default)]
+    pub idle_unload_secs: Option<u64>,
+    /// The alias its Basalt server reports (from the PC's config file).
+    #[serde(skip)]
+    pub served_id: Option<String>,
+    /// Found in Basalt's config on the PC (not written here).
+    #[serde(skip)]
+    pub discovered: bool,
+    /// The alias shown in Open WebUI when it differs from `id` (spaces).
+    #[serde(skip)]
+    pub name: Option<String>,
+    /// The model's context length (from Basalt's config or its /v1/models).
+    #[serde(skip)]
+    pub context: Option<u64>,
+}
+
+impl BasaltModel {
+    /// The alias Basalt reports for this model.
+    pub fn served(&self) -> &str {
+        self.served_id.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.id)
+    }
+}
+
+impl BasaltConfig {
+    /// The model with this id; a name with spaces finds its id ("Big 128K": "Big-128K").
+    pub fn model(&self, id: &str) -> Option<&BasaltModel> {
+        self.models.iter().find(|m| m.id == id).or_else(|| {
+            let id = model_id(id);
+            self.models.iter().find(|m| m.id == id)
+        })
+    }
+
+    /// The alias Basalt reports for model `id`.
+    pub fn served<'a>(&'a self, id: &'a str) -> &'a str {
+        self.model(id).map(BasaltModel::served).unwrap_or(id)
+    }
+
+    /// The models Basalt reports as `served` (aliases can repeat across entries).
+    pub fn models_serving<'a>(&'a self, served: &'a str) -> impl Iterator<Item = &'a BasaltModel> + 'a {
+        self.models.iter().filter(move |m| m.served() == served)
+    }
+
+    pub fn idle_unload_secs_for(&self, id: &str) -> u64 {
+        self.model(id).and_then(|m| m.idle_unload_secs).unwrap_or(self.idle_unload_secs)
+    }
+
+    /// Default request parameters for `id` (empty if none).
+    pub fn params_for(&self, id: &str) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.model(id).map(|m| &m.params).filter(|p| !p.is_empty())
+    }
+
+    /// The directory holding Basalt's config (and its `bin/` and `.venv/`).
+    fn config_dir(&self) -> &str {
+        match self.config_path.rfind('/') {
+            Some(0) => "/",
+            Some(i) => &self.config_path[..i],
+            None => ".",
+        }
+    }
+
+    /// How to start Basalt: the configured command, or a transient systemd
+    /// unit running `cli serve --config config_path` in its folder. The unit
+    /// comes back at once, keeps serving after the SSH session ends, and its
+    /// journal is the log the proxy shows while waiting.
+    pub fn start_command(&self) -> String {
+        if !self.start_cmd.trim().is_empty() {
+            return self.start_cmd.clone();
+        }
+        let key = self
+            .api_key_file
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| format!(" --api-key-file {}", shell_word(f)))
+            .unwrap_or_default();
+        format!(
+            "cd {} && systemd-run --user --collect --unit={BASALT_UNIT} \
+             --property=WorkingDirectory=$PWD {} serve --config {}{}",
+            shell_word(self.config_dir()),
+            shell_word(&self.cli),
+            shell_word(&self.config_path),
+            key,
+        )
+    }
+
+    /// How to stop Basalt: the configured command, or stop the transient unit.
+    pub fn stop_command(&self) -> String {
+        if !self.stop_cmd.trim().is_empty() {
+            return self.stop_cmd.clone();
+        }
+        format!("systemctl --user stop {BASALT_UNIT} || true")
+    }
+}
+
+impl Default for BasaltConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: "0.0.0.0:8091".into(),
+            url: String::new(),
+            client_api_key: None,
+            cli: "~/Projects/Basalt-Ampere/bin/basalt".into(),
+            config_path: "~/Projects/Basalt-Ampere/basalt_config.json".into(),
+            api_key_file: None,
+            start_cmd: String::new(),
+            stop_cmd: String::new(),
+            auto_discover: true,
+            models: Vec::new(),
+            ready_timeout_secs: 900,
+            idle_unload_secs: 1800,
+            unload_on_eject: true,
+            drop_params: Vec::new(),
+        }
+    }
+}
+
 impl Default for StrataConfig {
     fn default() -> Self {
         Self {
@@ -497,10 +679,14 @@ impl Config {
         if self.strata.url.is_empty() {
             self.strata.url = format!("http://{}:8080", self.pc.host);
         }
+        if self.basalt.url.is_empty() {
+            self.basalt.url = format!("http://{}:8080", self.pc.host);
+        }
         self.ollama.url = self.ollama.url.trim_end_matches('/').to_string();
         self.strata.url = self.strata.url.trim_end_matches('/').to_string();
-        if !self.ollama.enabled && !self.strata.enabled {
-            bail!("at least one of [ollama] or [strata] must be enabled");
+        self.basalt.url = self.basalt.url.trim_end_matches('/').to_string();
+        if !self.ollama.enabled && !self.strata.enabled && !self.basalt.enabled {
+            bail!("at least one of [ollama], [strata] or [basalt] must be enabled");
         }
         if self.strata.enabled {
             let mut seen = std::collections::HashSet::new();
@@ -539,6 +725,27 @@ impl Config {
             }
             if self.strata.models.is_empty() && !self.strata.auto_presets {
                 tracing::warn!("[strata] has no models and auto_presets is off: no Strata model can be used");
+            }
+        }
+        if self.basalt.enabled {
+            let mut seen = std::collections::HashSet::new();
+            for m in &mut self.basalt.models {
+                if m.id.trim().is_empty() {
+                    bail!("[[basalt.models]] entries need an `id`");
+                }
+                // Same rule as Strata models: Open WebUI refuses ids with whitespace.
+                if m.id.chars().any(char::is_whitespace) {
+                    let shown = m.id.trim().to_string();
+                    m.served_id = Some(shown.clone()); // Basalt reports the alias as written
+                    m.id = model_id(&shown);
+                    m.name = Some(shown);
+                }
+                if !seen.insert(m.id.clone()) {
+                    bail!("[[basalt.models]] id '{}' is listed twice", m.id);
+                }
+            }
+            if self.basalt.models.is_empty() && !self.basalt.auto_discover {
+                tracing::warn!("[basalt] has no models and auto_discover is off: no Basalt model can be used");
             }
         }
         match self.control_api_key.as_deref() {

@@ -1,4 +1,5 @@
 mod api;
+mod basalt;
 mod config;
 mod controller;
 mod remote;
@@ -57,6 +58,16 @@ async fn main() -> Result<()> {
             .with_context(|| format!("binding {addr}"))?;
         info!("Strata OpenAI API (Open WebUI \"OpenAI API\" connection) on http://{addr}/v1");
         let app = strata::router(ctl.clone());
+        servers.spawn(axum::serve(listener, app).with_graceful_shutdown(stopped()).into_future());
+    }
+
+    if ctl.cfg.basalt.enabled {
+        let addr = ctl.cfg.basalt.listen.clone();
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("binding {addr}"))?;
+        info!("Basalt OpenAI API (Open WebUI \"OpenAI API\" connection) on http://{addr}/v1");
+        let app = basalt::router(ctl.clone());
         servers.spawn(axum::serve(listener, app).with_graceful_shutdown(stopped()).into_future());
     }
 

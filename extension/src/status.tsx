@@ -12,6 +12,7 @@ import {
 import { ejectAll, getStatus, hostName, humanSecs, purge, sleep, Status, wake } from "./lib/api";
 import { usePolling } from "./lib/hooks";
 import { phaseText, withToast } from "./lib/run";
+import BasaltMonitor from "./basalt-monitor";
 import Monitor from "./monitor";
 
 export default function Command() {
@@ -48,6 +49,13 @@ function StatusMetadata({ s }: { s: Status }) {
           ? "Running"
           : "Stopped";
   const ollama = s.ollama_loaded.length ? s.ollama_loaded.join(", ") : s.ollama_up ? "Running, nothing loaded" : "Stopped";
+  const basalt = s.basalt_loading_model
+    ? `Loading ${s.basalt_loading_model}`
+    : s.basalt_loaded && s.basalt_loaded.length
+      ? `${s.basalt_loaded.join(", ")} (loaded)`
+      : s.basalt_up
+        ? "Running, no model loaded"
+        : "Stopped";
   const sleepIn = s.eject_suspend_in_secs ?? s.suspend_in_secs;
   return (
     <Detail.Metadata>
@@ -57,6 +65,7 @@ function StatusMetadata({ s }: { s: Status }) {
       {phaseText(s.phase) && <Detail.Metadata.Label title="Doing" text={phaseText(s.phase)} icon={Icon.CircleProgress} />}
       <Detail.Metadata.Separator />
       <Detail.Metadata.Label title="Strata" text={strata} icon={Icon.ComputerChip} />
+      <Detail.Metadata.Label title="Basalt" text={basalt} icon={Icon.Mountain} />
       <Detail.Metadata.Label title="Ollama" text={ollama} icon={Icon.Box} />
       <Detail.Metadata.Label title="Ready to answer" text={s.ready_models.join(", ") || "—"} />
       <Detail.Metadata.Separator />
@@ -85,6 +94,7 @@ function StatusActions({ s, refresh }: { s?: Status; refresh: () => void }) {
       <ActionPanel.Section>
         <Action title="Refresh" icon={Icon.ArrowClockwise} shortcut={{ modifiers: ["cmd"], key: "r" }} onAction={refresh} />
         <Action.Push title="Strata Monitor" icon={Icon.Gauge} shortcut={{ modifiers: ["cmd"], key: "m" }} target={<Monitor />} />
+      <Action.Push title="Basalt Monitor" icon={Icon.Gauge} shortcut={{ modifiers: ["cmd", "shift"], key: "m" }} target={<BasaltMonitor />} />
       </ActionPanel.Section>
       <ActionPanel.Section>
         <Action
@@ -92,6 +102,12 @@ function StatusActions({ s, refresh }: { s?: Status; refresh: () => void }) {
           icon={Icon.Bolt}
           shortcut={{ modifiers: ["cmd"], key: "p" }}
           onAction={() => withToast("Preheating Strata…", () => wake({ backend: "strata" }), refresh)}
+        />
+        <Action
+          title="Preheat Basalt"
+          icon={Icon.Bolt}
+          shortcut={{ modifiers: ["cmd", "shift"], key: "p" }}
+          onAction={() => withToast("Preheating Basalt…", () => wake({ backend: "basalt" }), refresh)}
         />
         {!s?.host_up && (
           <Action
@@ -101,7 +117,7 @@ function StatusActions({ s, refresh }: { s?: Status; refresh: () => void }) {
             onAction={() => withToast("Waking…", () => wake({ backend: "none" }), refresh)}
           />
         )}
-        {(s?.strata_loaded || (s?.ollama_loaded.length ?? 0) > 0) && (
+        {(s?.strata_loaded || (s?.basalt_loaded?.length ?? 0) > 0 || (s?.ollama_loaded.length ?? 0) > 0) && (
           <Action
             title="Eject All Models"
             icon={Icon.Eject}

@@ -1,7 +1,7 @@
 //! Tracks the AI PC's state and drives every transition: wake-on-LAN, starting and
 //! stopping Ollama/Strata, loading models, and suspending the PC when idle.
 
-use crate::config::{preset_profile, Config, StrataConfig, StrataModel};
+use crate::config::{model_id, preset_profile, BasaltConfig, BasaltModel, Config, StrataConfig, StrataModel, BASALT_UNIT};
 use crate::remote::{ExitError, Remote};
 use crate::wol;
 use anyhow::{anyhow, bail, Context, Result};
@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 pub enum Backend {
     Ollama,
     Strata,
+    Basalt,
 }
 
 impl Backend {
@@ -31,6 +32,7 @@ impl Backend {
         match self {
             Backend::Ollama => "Ollama",
             Backend::Strata => "Strata",
+            Backend::Basalt => "Basalt",
         }
     }
 }
@@ -180,6 +182,23 @@ pub struct Cache {
     /// Per Strata model (by its id in Open WebUI): the /v1/models entry its
     /// server gave last time it ran.
     pub strata_meta: HashMap<String, Value>,
+    /// Basalt's /v1/models entries as its server gave them last (status stripped).
+    pub basalt_models: Vec<Value>,
+    /// Models found in Basalt's config file on the PC (`auto_discover`), kept
+    /// so they are listed while it sleeps.
+    pub basalt_presets: Vec<FoundBasalt>,
+    /// Basalt's API key, read from its key file on the PC during discovery.
+    pub basalt_api_key: Option<String>,
+}
+
+/// A model in Basalt's config file on the PC (`auto_discover`).
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct FoundBasalt {
+    /// The alias Basalt reports (also its model id in Open WebUI, dashes for spaces).
+    pub alias: String,
+    /// `max-context` from its config entry.
+    pub context: Option<u64>,
 }
 
 /// A `strata launch` preset the proxy can start (`auto_presets`).
@@ -241,6 +260,98 @@ fn effective_strata(base: &StrataConfig, presets: &[FoundPreset], run: &HashMap<
     sc
 }
 
+/// What the proxy uses as `[basalt]`: the configured models and the ones
+/// found in Basalt's config file on the PC (`auto_discover`).
+fn effective_basalt(base: &BasaltConfig, found: &[FoundBasalt]) -> BasaltConfig {
+    let mut bc = base.clone();
+    if !bc.auto_discover {
+        return bc;
+    }
+    for f in found {
+        let id = model_id(&f.alias);
+        // A [[basalt.models]] entry for the same id (or alias) wins.
+        if bc.models.iter().any(|m| m.id == id || m.served() == f.alias) {
+            continue;
+        }
+        bc.models.push(BasaltModel {
+            name: (id != f.alias).then(|| f.alias.clone()),
+            id,
+            params: Default::default(),
+            idle_unload_secs: None,
+            served_id: Some(f.alias.clone()),
+            discovered: true,
+            context: f.context,
+        });
+    }
+    bc
+}
+
+/// Basalt's config file allows `//` line comments (outside strings).
+fn strip_json_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_str = false;
+    let mut esc = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        out.push(n);
+                        break;
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The models and server port in Basalt's config file: (`models`, `server.port`).
+/// A model's alias is its entry's `alias`, else its file name without `.basalt`.
+fn parse_basalt_config(text: &str) -> Option<(Vec<FoundBasalt>, Option<u64>)> {
+    let v: Value = serde_json::from_str(&strip_json_comments(text)).ok()?;
+    let entries = v.get("models")?.as_array()?;
+    let mut found = Vec::new();
+    for e in entries {
+        let file = e.get("model").and_then(Value::as_str).unwrap_or_default();
+        let stem = file
+            .rsplit('/')
+            .next()
+            .unwrap_or(file)
+            .strip_suffix(".basalt")
+            .unwrap_or(file.rsplit('/').next().unwrap_or(file));
+        let alias = e
+            .get("alias")
+            .and_then(Value::as_str)
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| a.trim().to_string())
+            .unwrap_or_else(|| stem.to_string());
+        if alias.is_empty() {
+            continue;
+        }
+        found.push(FoundBasalt { alias, context: e.get("max-context").and_then(Value::as_u64) });
+    }
+    let port = v.get("server").and_then(|s| s.get("port")).and_then(Value::as_u64);
+    Some((found, port))
+}
+
 /// A start command's error saying the service already runs (Strata 0.2:
 /// "this profile already has a live managed runtime", exit 6).
 fn already_running(err: &str) -> bool {
@@ -299,6 +410,15 @@ impl Cache {
         self.strata_meta.clear();
         n
     }
+
+    /// Forget everything cached about Basalt's models. Returns how many there were.
+    pub fn forget_basalt(&mut self) -> usize {
+        let n = self.basalt_models.len() + self.basalt_presets.len();
+        self.basalt_models.clear();
+        self.basalt_presets.clear();
+        self.basalt_api_key = None;
+        n
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -312,6 +432,7 @@ pub struct State {
     pub host_up: bool,
     pub ollama_up: bool,
     pub strata_up: bool,
+    pub basalt_up: bool,
     /// Raw `models` array from Ollama's /api/ps.
     pub ollama_ps: Vec<Value>,
     /// Upstream id of the Strata model considered loaded.
@@ -321,6 +442,15 @@ pub struct State {
     /// Model ids the running Strata currently reports in /v1/models.
     pub strata_live: Vec<String>,
     pub strata_last_used: Option<Instant>,
+    /// Basalt model ids (proxy ids) currently loaded in its router.
+    pub basalt_loaded: Vec<String>,
+    /// The Basalt model being loaded right now (shown as "loading").
+    pub basalt_loading: Option<String>,
+    pub basalt_last_used: Option<Instant>,
+    /// keep_alive from the last Basalt request that set one (None = config).
+    pub basalt_keep: Option<KeepAlive>,
+    /// Last status Basalt reported per model id ("loaded"/"loading"/"unloaded"/"failed").
+    pub basalt_statuses: HashMap<String, String>,
     pub inflight: usize,
     /// Since when nothing has been loaded and nothing is running.
     pub idle_since: Option<Instant>,
@@ -334,12 +464,15 @@ pub struct State {
     /// Per Ollama model: (num_ctx requested, context_length Ollama reported).
     ctx_seen: HashMap<String, (u64, u64)>,
     /// Requests being answered by each backend right now (indexed by `Backend::idx`).
-    busy: [usize; 2],
+    busy: [usize; 3],
     /// The PC and services have been checked at least once since the proxy
     /// started; until then nothing counts as ready (the state is still filling in).
     checked: bool,
     /// When `auto_presets` last read the presets (None: not since the PC woke).
     last_discovery: Option<Instant>,
+    /// When Basalt's config was last read (None: not since the PC woke).
+    basalt_last_discovery: Option<Instant>,
+    basalt_skipped: Vec<String>,
     /// Presets not listed, with the reason (logged when it changes).
     presets_skipped: Vec<String>,
     /// Ollama models ejected a moment ago. Ollama answers an eject at once and
@@ -360,6 +493,7 @@ pub struct State {
     host_fails: u32,
     ollama_fails: u32,
     strata_fails: u32,
+    basalt_fails: u32,
 }
 
 /// What Strata's /v1/models answered.
@@ -374,6 +508,21 @@ enum StrataProbe {
     HostRefused(String),
     /// No HTTP answer at all.
     Down(String),
+}
+
+/// What Basalt's /health answered.
+enum BasaltProbe {
+    Ready,
+    /// Answers as Basalt, but not ready yet (503 while starting).
+    Answering(u16),
+    /// 401/403: the API key doesn't match.
+    Unauthorized(u16),
+    /// Refused for the Host name (Basalt's allowed-host guard).
+    HostRefused(String),
+    /// No HTTP answer at all.
+    Down(String),
+    /// Something answers on the port, but /health doesn't say basalt (e.g. Strata).
+    NotBasalt,
 }
 
 /// Result of one readiness check while starting a service.
@@ -450,6 +599,7 @@ impl State {
         let idle = self.host_up
             && self.ollama_ps.is_empty()
             && self.strata_loaded.is_none()
+            && self.basalt_loaded.is_empty()
             && self.inflight == 0;
         if idle {
             if self.idle_since.is_none() {
@@ -468,10 +618,15 @@ impl State {
         self.host_up = false;
         self.ollama_up = false;
         self.strata_up = false;
+        self.basalt_up = false;
         self.ollama_ps.clear();
         self.strata_loaded = None;
         self.strata_running = None;
         self.strata_live.clear();
+        self.basalt_loaded.clear();
+        self.basalt_loading = None;
+        self.basalt_keep = None;
+        self.basalt_statuses.clear();
         self.idle_since = None;
         self.eject_suspend_at = None;
         self.strata_loading = None;
@@ -479,11 +634,13 @@ impl State {
         self.strata_keep = None;
         self.ollama_ejected.clear();
         self.last_discovery = None;
+        self.basalt_last_discovery = None;
         self.cache.woken_by_proxy = false;
         self.keep_awake = false;
         self.host_fails = 0;
         self.ollama_fails = 0;
         self.strata_fails = 0;
+        self.basalt_fails = 0;
     }
 }
 
@@ -503,6 +660,8 @@ pub struct Controller {
     persist_lock: Mutex<()>,
     /// `[strata]` as used: the config plus the presets found on the PC.
     strata: std::sync::RwLock<Arc<StrataConfig>>,
+    /// `[basalt]` as used: the config plus the models found on the PC.
+    basalt: std::sync::RwLock<Arc<BasaltConfig>>,
 }
 
 /// Held for the lifetime of a proxied request; keeps the PC from being suspended.
@@ -517,6 +676,9 @@ impl Drop for Activity {
         st.inflight = st.inflight.saturating_sub(1);
         if self.backend == Some(Backend::Strata) {
             st.strata_last_used = Some(Instant::now());
+        }
+        if self.backend == Some(Backend::Basalt) {
+            st.basalt_last_used = Some(Instant::now());
         }
         st.update_idle();
     }
@@ -633,9 +795,14 @@ impl Controller {
         if !cfg.strata.enabled {
             st.cache.forget_strata();
         }
+        if !cfg.basalt.enabled {
+            st.cache.forget_basalt();
+        }
         let strata = std::sync::RwLock::new(Arc::new(effective_strata(&cfg.strata, &st.cache.strata_presets, &st.cache.strata_run)));
+        let basalt = std::sync::RwLock::new(Arc::new(effective_basalt(&cfg.basalt, &st.cache.basalt_presets)));
         Ok(Arc::new(Self {
             strata,
+            basalt,
             cfg: Arc::new(cfg),
             http,
             probe,
@@ -652,6 +819,12 @@ impl Controller {
     /// `strata launch` presets found on the PC (`auto_presets`).
     pub fn sc(&self) -> Arc<StrataConfig> {
         self.strata.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `[basalt]` as the proxy uses it now: the config's models plus the ones
+    /// found in Basalt's config file on the PC (`auto_discover`).
+    pub fn bc(&self) -> Arc<BasaltConfig> {
+        self.basalt.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Does the proxy need to read anything from the PC about Strata models?
@@ -918,6 +1091,9 @@ impl Controller {
         if backend == Some(Backend::Strata) {
             st.strata_last_used = Some(Instant::now());
         }
+        if backend == Some(Backend::Basalt) {
+            st.basalt_last_used = Some(Instant::now());
+        }
         st.update_idle();
         Activity {
             ctl: self.clone(),
@@ -1020,6 +1196,512 @@ impl Controller {
         let mut st = self.state();
         if k != KeepAlive::Unload {
             st.strata_keep = Some(k);
+        }
+    }
+
+    // --------------------------------------------------------------- basalt models
+
+    /// The Basalt models: `[[basalt.models]]`, then the ones in Basalt's config on the PC.
+    pub fn basalt_ids(&self) -> Vec<String> {
+        self.bc().models.iter().map(|m| m.id.clone()).collect()
+    }
+
+    /// The proxy id Basalt's alias `id` stands for (spaces become dashes).
+    pub fn basalt_canonical(&self, id: &str) -> String {
+        self.bc().model(id).map(|m| m.id.clone()).unwrap_or_else(|| id.to_string())
+    }
+
+    /// Is this a Basalt model (as opposed to an Ollama/Strata one)?
+    pub fn is_basalt_model(&self, id: &str) -> bool {
+        let id = self.basalt_canonical(id);
+        self.cfg.basalt.enabled && self.bc().models.iter().any(|m| m.id == id)
+    }
+
+    /// Basalt's API key as read from its key file on the PC (None: no key).
+    fn basalt_key(&self) -> Option<String> {
+        self.state().cache.basalt_api_key.clone().filter(|k| !k.trim().is_empty())
+    }
+
+    fn basalt_req(&self, client: &reqwest::Client, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let key = self.basalt_key();
+        self.basalt_req_with(client, method, path, key.as_deref())
+    }
+
+    fn basalt_req_with(&self, client: &reqwest::Client, method: reqwest::Method, path: &str, key: Option<&str>) -> reqwest::RequestBuilder {
+        let rb = client.request(method, format!("{}{}", self.cfg.basalt.url, path));
+        match key {
+            Some(k) => rb.bearer_auth(k),
+            None => rb,
+        }
+    }
+
+    /// Basalt uses the same auth as Strata: Bearer (added here) and x-api-key.
+    fn basalt_auth(&self, headers: &mut reqwest::header::HeaderMap) {
+        if let Some(k) = self.basalt_key() {
+            headers.remove(reqwest::header::AUTHORIZATION);
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(&k) {
+                headers.insert("x-api-key", v);
+            }
+        }
+    }
+
+    /// Eject Basalt model(s): `model` = only that one (a proxy id), None = all loaded.
+    pub fn mark_basalt_unloaded(&self, model: Option<&str>) {
+        let mut st = self.state();
+        match model {
+            None => {
+                if !st.basalt_loaded.is_empty() {
+                    info!("Basalt models ejected: {}", st.basalt_loaded.join(", "));
+                }
+                st.basalt_loaded.clear();
+            }
+            Some(id) => {
+                let before = st.basalt_loaded.len();
+                st.basalt_loaded.retain(|m| m != id);
+                if st.basalt_loaded.len() != before {
+                    info!("Basalt model {id} ejected");
+                }
+            }
+        }
+        st.update_idle();
+    }
+
+    /// A Basalt request carried an Ollama-style keep_alive.
+    pub fn set_basalt_keep_alive(&self, k: KeepAlive) {
+        let mut st = self.state();
+        if k != KeepAlive::Unload {
+            st.basalt_keep = Some(k);
+        }
+    }
+
+    /// llama.cpp-style residency for a Basalt model id: loaded / loading / unloaded.
+    pub fn basalt_status(&self, id: &str) -> &'static str {
+        let id = self.basalt_canonical(id);
+        let st = self.state();
+        if st.basalt_loading.as_deref() == Some(id.as_str()) {
+            return "loading";
+        }
+        match st.basalt_statuses.get(&id).map(String::as_str) {
+            Some("loading") => "loading",
+            Some("loaded") => "loaded",
+            _ if st.basalt_loaded.contains(&id) => "loaded",
+            _ => "unloaded",
+        }
+    }
+
+    // --------------------------------------------------------------- basalt discovery
+
+    /// Does the proxy need to read Basalt's setup from the PC?
+    fn reads_basalt_setup(&self) -> bool {
+        let c = &self.cfg.basalt;
+        c.enabled && (c.auto_discover || c.api_key_file.is_some())
+    }
+
+    /// Read Basalt's config file (models, port) and key file on the PC over SSH.
+    pub async fn read_basalt_setup(&self) -> Result<()> {
+        if !self.reads_basalt_setup() {
+            return Ok(());
+        }
+        let r = self.read_basalt_setup_once().await;
+        if r.is_err() {
+            self.state().basalt_last_discovery = Instant::now().checked_sub(PRESET_REFRESH - Duration::from_secs(60));
+        }
+        r
+    }
+
+    async fn read_basalt_setup_once(&self) -> Result<()> {
+        let base = &self.cfg.basalt;
+        self.state().basalt_last_discovery = Some(Instant::now());
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let tilde = |s: &str| match s.strip_prefix("~/") {
+            Some(rest) => format!("~/{}", quote(rest)),
+            None => quote(s),
+        };
+        let mut script = format!("cat {}", tilde(&base.config_path));
+        if base.api_key_file.is_some() {
+            script.push_str(&format!("; echo '@@key@@'; cat {} 2>/dev/null; true", tilde(base.api_key_file.as_deref().unwrap())));
+        }
+        let out = self.remote.run(&script, Duration::from_secs(60)).await.context("reading Basalt's config")?;
+        let (text, key_text) = match out.split_once("@@key@@") {
+            Some((cfg, key)) => (cfg, Some(key)),
+            None => (out.as_str(), None),
+        };
+        let (found, port) = parse_basalt_config(text).with_context(|| format!("{} gave no model list", base.config_path))?;
+        let mut skipped = Vec::new();
+        let mut found = found;
+        if base.auto_discover {
+            let want_port = reqwest::Url::parse(&base.url).ok().and_then(|u| u.port_or_known_default());
+            if let (Some(p), Some(w)) = (port, want_port) {
+                if p != w as u64 {
+                    skipped.push(format!(
+                        "{} serves on port {p}, the proxy expects {w} ([basalt] url)",
+                        base.config_path
+                    ));
+                    found.clear();
+                }
+            }
+        } else {
+            found.clear();
+        }
+        let key = key_text.and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()).map(String::from));
+        self.apply_basalt_setup(found, key, skipped);
+        Ok(())
+    }
+
+    /// Use what was read from the PC (and log what changed).
+    fn apply_basalt_setup(&self, found: Vec<FoundBasalt>, key: Option<String>, skipped: Vec<String>) {
+        let changed = {
+            let mut st = self.state();
+            let key_changed = key.is_some() && st.cache.basalt_api_key != key;
+            let changed = st.cache.basalt_presets != found || key_changed;
+            if changed {
+                st.cache.basalt_presets = found.clone();
+                if key.is_some() {
+                    st.cache.basalt_api_key = key.clone();
+                }
+            }
+            if st.basalt_skipped != skipped {
+                for s in &skipped {
+                    warn!("Basalt model not usable: {s}");
+                }
+            }
+            st.basalt_skipped = skipped;
+            changed
+        };
+        if !changed {
+            return;
+        }
+        let bc = effective_basalt(&self.cfg.basalt, &found);
+        let listed: Vec<String> = bc.models.iter().filter(|m| m.discovered).map(|m| m.id.clone()).collect();
+        if self.cfg.basalt.auto_discover {
+            info!("Basalt models listed: {}", if listed.is_empty() { "none".into() } else { listed.join(", ") });
+        }
+        if bc.models.iter().any(|_| key.is_some()) && self.cfg.basalt.client_api_key.as_deref().is_none_or(str::is_empty) {
+            warn!(
+                "Basalt serves with an API key but [basalt] client_api_key is not set: the proxy's Basalt port \
+                 adds the key for anyone who can reach it"
+            );
+        }
+        *self.basalt.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(bc);
+        self.persist();
+    }
+
+    // --------------------------------------------------------------- basalt probes
+
+    /// Basalt is up: it answers /health as itself. There is no port check alone:
+    /// Strata defaults to the same port, so the fingerprint matters.
+    async fn basalt_alive(&self) -> bool {
+        matches!(self.probe_basalt().await, BasaltProbe::Ready | BasaltProbe::Answering(_))
+    }
+
+    async fn basalt_alive_patient(&self) -> bool {
+        if self.basalt_alive().await {
+            return true;
+        }
+        let was_up = {
+            let st = self.state();
+            st.basalt_up
+        };
+        if !was_up {
+            return false;
+        }
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.basalt_alive().await {
+                debug!("Basalt missed a probe but answers again");
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn probe_basalt(&self) -> BasaltProbe {
+        match self.basalt_req(&self.probe, reqwest::Method::GET, "/health").send().await {
+            Ok(r) if r.status().is_success() || r.status().as_u16() == 503 => {
+                let code = r.status().as_u16();
+                let v: Value = r.json().await.unwrap_or_default();
+                if v.get("service").and_then(Value::as_str) == Some("basalt") {
+                    if code == 503 {
+                        BasaltProbe::Answering(503)
+                    } else {
+                        BasaltProbe::Ready
+                    }
+                } else {
+                    BasaltProbe::NotBasalt
+                }
+            }
+            Ok(r) if r.status().as_u16() == 401 => BasaltProbe::Unauthorized(401),
+            Ok(r) if r.status().as_u16() == 403 => {
+                let text = r.text().await.unwrap_or_default();
+                if text.to_lowercase().contains("host") {
+                    BasaltProbe::HostRefused(crate::api::error_text(&text))
+                } else {
+                    BasaltProbe::Unauthorized(403)
+                }
+            }
+            Ok(r) => BasaltProbe::Answering(r.status().as_u16()),
+            Err(e) if e.is_timeout() && !e.is_connect() => BasaltProbe::Answering(0),
+            Err(e) => BasaltProbe::Down(if e.is_timeout() {
+                "connection timed out".into()
+            } else if e.is_connect() {
+                "connection refused or unreachable".into()
+            } else {
+                e.to_string()
+            }),
+        }
+    }
+
+    /// Refresh Basalt's model list and loaded set from its /v1/models. Returns liveness.
+    async fn refresh_basalt(&self) -> bool {
+        if !matches!(self.probe_basalt().await, BasaltProbe::Ready | BasaltProbe::Answering(_)) {
+            return false;
+        }
+        let bc = self.bc();
+        let r = self.basalt_req(&self.probe, reqwest::Method::GET, "/v1/models").send().await;
+        let data = match r {
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+            _ => return false,
+        };
+        let rows: Vec<Value> = data
+            .as_ref()
+            .and_then(|d| d.get("data"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut statuses: HashMap<String, String> = HashMap::new();
+        let mut loaded: Vec<String> = Vec::new();
+        for row in &rows {
+            let Some(served) = row.get("id").and_then(Value::as_str) else { continue };
+            let id = bc
+                .model(served)
+                .map(|m| m.id.clone())
+                .or_else(|| bc.models_serving(served).next().map(|m| m.id.clone()))
+                .unwrap_or_else(|| served.to_string());
+            let status = row
+                .pointer("/status/value")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if row.get("loaded").and_then(Value::as_bool) == Some(true) {
+                        "loaded".into()
+                    } else if row.get("loaded").and_then(Value::as_bool) == Some(false) {
+                        "unloaded".into()
+                    } else {
+                        "unloaded".into()
+                    }
+                });
+            if status == "loaded" && !loaded.contains(&id) {
+                loaded.push(id.clone());
+            }
+            statuses.insert(id, status);
+        }
+        let changed = {
+            let mut st = self.state();
+            st.basalt_up = true;
+            let was_loading = st.basalt_loading.clone();
+            if was_loading.as_ref().is_some_and(|m| loaded.contains(m)) {
+                st.basalt_loading = None;
+            }
+            let before = st.cache.basalt_models.clone();
+            let mut kept: Vec<Value> = Vec::new();
+            for row in &rows {
+                let mut row = row.clone();
+                if let Some(o) = row.as_object_mut() {
+                    o.remove("status");
+                }
+                kept.push(row);
+            }
+            st.cache.basalt_models = kept;
+            let loaded_changed = st.basalt_loaded != loaded;
+            st.basalt_loaded = loaded;
+            st.basalt_statuses = statuses;
+            if loaded_changed {
+                st.update_idle();
+            }
+            st.cache.basalt_models != before || loaded_changed
+        };
+        if changed {
+            self.persist();
+        }
+        true
+    }
+
+    /// POST /v1/load: Basalt swaps the model in and answers once it is loaded.
+    async fn basalt_load_model(&self, id: &str) -> Result<()> {
+        let alias = self.bc().served(id).to_string();
+        let r = self
+            .basalt_req(&self.http, reqwest::Method::POST, "/v1/load")
+            .timeout(Duration::from_secs(self.cfg.basalt.ready_timeout_secs))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({ "model": alias }))
+            .send()
+            .await
+            .context("Basalt stopped answering")?;
+        if !r.status().is_success() {
+            let code = r.status();
+            let text = r.text().await.unwrap_or_default();
+            bail!("Basalt answered HTTP {} loading {id}: {}", code.as_u16(), crate::api::error_text(&text));
+        }
+        self.refresh_basalt().await;
+        let st = self.state();
+        if st.basalt_loaded.iter().any(|m| m == id) {
+            return Ok(());
+        }
+        match st.basalt_statuses.get(id).map(String::as_str) {
+            Some("failed") => bail!("Basalt reported {id} as failed to load"),
+            _ => Ok(()),
+        }
+    }
+
+    /// POST /v1/unload for `ids` (proxy ids), after an eject with `unload_on_eject`.
+    pub async fn basalt_unload_model(&self, ids: &[String]) {
+        if !self.cfg.basalt.unload_on_eject || !self.state().basalt_up {
+            return;
+        }
+        let bc = self.bc();
+        for id in ids {
+            let alias = bc.served(id);
+            let r = self
+                .basalt_req(&self.probe, reqwest::Method::POST, "/v1/unload")
+                .timeout(Duration::from_secs(30))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .json(&json!({ "model": alias }))
+                .send()
+                .await;
+            match r {
+                Ok(r) if r.status().is_success() => {
+                    let mut st = self.state();
+                    st.basalt_loaded.retain(|m| m != id);
+                    if let Some(s) = st.basalt_statuses.get_mut(id) {
+                        *s = "unloaded".into();
+                    }
+                    info!("Basalt unloaded {id}: its VRAM is free (the server keeps running)");
+                }
+                Ok(r) if r.status().as_u16() == 409 => info!("Basalt is busy with a request: {id} stays loaded"),
+                Ok(r) => warn!("Basalt /v1/unload: HTTP {}", r.status()),
+                Err(e) => warn!("Basalt /v1/unload failed: {e}"),
+            }
+        }
+    }
+
+    /// Basalt's /metrics (for the extension's monitor and /proxy/basalt-metrics).
+    pub async fn basalt_metrics(&self) -> Result<Value> {
+        let r = self
+            .basalt_req(&self.probe, reqwest::Method::GET, "/metrics")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("reading Basalt's metrics")?;
+        if !r.status().is_success() {
+            bail!("Basalt answered HTTP {} for /metrics", r.status().as_u16());
+        }
+        r.json().await.context("Basalt's /metrics was not JSON")
+    }
+
+    /// A read (GET, HEAD) passed to Basalt as it is: one attempt.
+    pub async fn basalt_read(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        mut headers: reqwest::header::HeaderMap,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.basalt_auth(&mut headers);
+        self.basalt_req(&self.http, method, path_and_query).headers(headers).send().await
+    }
+
+    /// Forward a request to Basalt unchanged (except auth). Basalt queues swaps
+    /// itself, but answers 503 while starting: keep retrying, as its Retry-After
+    /// says, and show the wait with Basalt's reason.
+    pub async fn basalt_forward(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        mut headers: reqwest::header::HeaderMap,
+        body: bytes::Bytes,
+        model: Option<String>,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.basalt_auth(&mut headers);
+        let deadline = Instant::now() + Duration::from_secs(self.cfg.basalt.ready_timeout_secs);
+        let every = Duration::from_secs(self.cfg.ui.progress_interval_secs.max(1));
+        let label = "Waiting for Basalt";
+        let limit = format!(" (gives up after {})", fmt_secs(self.cfg.basalt.ready_timeout_secs));
+        let mut waiting: Option<(Instant, Instant)> = None;
+        let mut last_reason: Option<String> = None;
+        loop {
+            let rb = self
+                .basalt_req(&self.http, method.clone(), path_and_query)
+                .headers(headers.clone())
+                .body(body.clone());
+            let resp = match rb.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some((since, _)) = waiting {
+                        self.state().basalt_loading = None;
+                        self.say(format!("✗ {label} failed after {}s: Basalt stopped answering", since.elapsed().as_secs()));
+                    }
+                    return Err(e);
+                }
+            };
+            let unavailable = resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE;
+            if !unavailable || Instant::now() > deadline {
+                if resp.status().is_success() && method == reqwest::Method::POST {
+                    if let Some(m) = &model {
+                        let mut st = self.state();
+                        if !st.basalt_loaded.contains(m) {
+                            st.basalt_loaded.push(m.clone());
+                        }
+                        st.basalt_statuses.insert(m.clone(), "loaded".into());
+                        st.basalt_last_used = Some(Instant::now());
+                        if st.basalt_loading.as_ref() == Some(m) {
+                            st.basalt_loading = None;
+                        }
+                    }
+                }
+                if let Some((since, _)) = waiting {
+                    self.state().basalt_loading = None;
+                    if unavailable {
+                        self.say(format!(
+                            "✗ {label} failed after {}s: still unavailable after {}",
+                            since.elapsed().as_secs(),
+                            fmt_secs(self.cfg.basalt.ready_timeout_secs)
+                        ));
+                    } else {
+                        self.say(format!("✓ {label} ({}s)", since.elapsed().as_secs()));
+                        self.say("Ready.");
+                    }
+                }
+                return Ok(resp);
+            }
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 15);
+            let reason = crate::api::error_text(&resp.text().await.unwrap_or_default());
+            let reason = Some(reason).filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "HTTP 503".into());
+            match &mut waiting {
+                None => {
+                    if let Some(m) = &model {
+                        self.state().basalt_loading = Some(m.clone());
+                    }
+                    self.say(format!("{label}: {reason}…{limit}"));
+                    waiting = Some((Instant::now(), Instant::now()));
+                    last_reason = Some(reason);
+                }
+                Some((since, last)) => {
+                    if last_reason.as_ref() != Some(&reason) {
+                        self.say(format!("   ↳ {reason}"));
+                        last_reason = Some(reason);
+                    }
+                    if last.elapsed() >= every {
+                        *last = Instant::now();
+                        self.say(format!("⏳ {label}… {}s{limit}", since.elapsed().as_secs()));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(retry_after).min(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100))).await;
         }
     }
 
@@ -1227,19 +1909,24 @@ impl Controller {
     /// POST /proxy/purge: forget the cached model lists (and model details) of
     /// the given backends, then read them again from whatever runs now.
     /// Returns how many models each list held.
-    pub async fn purge_cache(&self, ollama: bool, strata: bool) -> (usize, usize) {
+    pub async fn purge_cache(&self, ollama: bool, strata: bool, basalt: bool) -> (usize, usize, usize) {
         let counts = {
             let mut st = self.state();
             (
                 if ollama { st.cache.forget_ollama() } else { 0 },
                 if strata { st.cache.forget_strata() } else { 0 },
+                if basalt { st.cache.forget_basalt() } else { 0 },
             )
         };
-        info!("model cache purged ({} Ollama, {} Strata entries)", counts.0, counts.1);
+        info!("model cache purged ({} Ollama, {} Strata, {} Basalt entries)", counts.0, counts.1, counts.2);
         if strata {
             // Found presets are forgotten too; read again below if the PC is awake.
             *self.strata.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(effective_strata(&self.cfg.strata, &[], &HashMap::new()));
             self.state().last_discovery = None;
+        }
+        if basalt {
+            *self.basalt.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(effective_basalt(&self.cfg.basalt, &[]));
+            self.state().basalt_last_discovery = None;
         }
         self.persist();
         if strata && self.state().host_up {
@@ -1247,15 +1934,23 @@ impl Controller {
                 warn!("could not read the Strata setup: {e:#}");
             }
         }
-        let (o_up, s_up) = {
+        if basalt && self.state().host_up {
+            if let Err(e) = self.read_basalt_setup().await {
+                warn!("could not read the Basalt setup: {e:#}");
+            }
+        }
+        let (o_up, s_up, b_up) = {
             let st = self.state();
-            (st.ollama_up, st.strata_up)
+            (st.ollama_up, st.strata_up, st.basalt_up)
         };
         if ollama && o_up && self.cfg.ollama.enabled {
             self.refresh_ollama().await;
         }
         if strata && s_up && self.cfg.strata.enabled {
             self.refresh_strata().await;
+        }
+        if basalt && b_up && self.cfg.basalt.enabled {
+            self.refresh_basalt().await;
         }
         counts
     }
@@ -1729,6 +2424,17 @@ impl Controller {
         r
     }
 
+    /// Stop Basalt's server (the transient unit from the default start command).
+    async fn stop_basalt(&self) -> Result<()> {
+        let r = self.run_cmd("stop Basalt", &self.cfg.basalt.stop_command()).await;
+        let mut st = self.state();
+        st.basalt_up = false;
+        st.basalt_loaded.clear();
+        st.basalt_loading = None;
+        st.basalt_statuses.clear();
+        r
+    }
+
     /// Run one transition step: announce it, report an elapsed-time counter
     /// every `ui.progress_interval_secs`, then report the result.
     async fn step<T>(&self, label: &str, fut: impl Future<Output = Result<T>>) -> Result<T> {
@@ -2091,6 +2797,7 @@ impl Controller {
         let leaving = match backend {
             Backend::Ollama => st.phase == "stopping ollama",
             Backend::Strata => matches!(st.phase, "stopping strata" | "switching strata model"),
+            Backend::Basalt => st.phase == "stopping basalt",
         };
         if leaving {
             return false;
@@ -2107,6 +2814,13 @@ impl Controller {
                     && st.strata_warm
                     && (!excl || !ollama_in_the_way)
                     && model.is_none_or(|m| st.strata_loaded.as_deref() == Some(m))
+            }
+            Backend::Basalt => {
+                let ollama_in_the_way = st.ollama_up && (!self.cfg.power.embeddings_keep_strata || st.ollama_blocks_gpu());
+                let strata_in_the_way = st.strata_up;
+                st.basalt_up
+                    && (!excl || (!ollama_in_the_way && !strata_in_the_way))
+                    && model.is_none_or(|m| st.basalt_loaded.iter().any(|x| x.as_str() == m))
             }
         }
     }
@@ -2136,6 +2850,20 @@ impl Controller {
         {
             self.strata_gone();
         }
+        // Basalt's router may have swapped/unloaded behind our back: refresh its
+        // loaded set now, so a load is never silent (and a dead server is restarted).
+        if backend == Backend::Basalt && self.state().basalt_up {
+            if !self.refresh_basalt().await && !self.basalt_alive_patient().await {
+                let mut st = self.state();
+                if st.basalt_up {
+                    info!("Basalt doesn't answer any more: it will be started again");
+                }
+                st.basalt_up = false;
+                st.basalt_loaded.clear();
+                st.basalt_statuses.clear();
+                st.update_idle();
+            }
+        }
         if self.is_ready_for(backend, &want) {
             return Ok(());
         }
@@ -2161,6 +2889,9 @@ impl Controller {
             st.checked |= res.is_ok(); // it probed everything it relies on
             st.phase = "idle";
             st.strata_loading = None;
+            if backend == Backend::Basalt {
+                st.basalt_loading = None;
+            }
             st.last_error = res.as_ref().err().map(|e| format!("{e:#}"));
             if res.is_err() {
                 st.error_count += 1;
@@ -2191,6 +2922,11 @@ impl Controller {
                     self.let_answers_finish(Backend::Strata).await;
                     // A failed stop is reported but not fatal.
                     let _ = self.step("Stopping Strata", self.stop_strata()).await;
+                }
+                if c.power.exclusive_backends && !want.coexist && c.basalt.enabled && self.basalt_alive().await {
+                    self.state().phase = "stopping basalt";
+                    self.let_answers_finish(Backend::Basalt).await;
+                    let _ = self.step("Stopping Basalt", self.stop_basalt()).await;
                 }
                 if !self.ollama_alive().await {
                     self.state().phase = "starting ollama";
@@ -2242,6 +2978,11 @@ impl Controller {
                 }
             }
             Backend::Strata => {
+                if c.power.exclusive_backends && c.basalt.enabled && self.basalt_alive().await {
+                    self.state().phase = "stopping basalt";
+                    self.let_answers_finish(Backend::Basalt).await;
+                    let _ = self.step("Stopping Basalt", self.stop_basalt()).await;
+                }
                 let ollama_in_the_way = c.power.exclusive_backends
                     && c.ollama.enabled
                     && self.ollama_alive().await
@@ -2403,6 +3144,115 @@ impl Controller {
                 }
                 return Ok(());
             }
+            Backend::Basalt => {
+                // Stop the other backends first (they share the GPU and, for
+                // Strata, the same default port).
+                if c.power.exclusive_backends && c.strata.enabled && self.strata_alive().await {
+                    self.state().phase = "stopping strata";
+                    self.let_answers_finish(Backend::Strata).await;
+                    let _ = self.step("Stopping Strata", self.stop_strata()).await;
+                }
+                let ollama_in_the_way = c.power.exclusive_backends
+                    && c.ollama.enabled
+                    && self.ollama_alive().await
+                    && (!c.power.embeddings_keep_strata || {
+                        self.refresh_ollama().await;
+                        self.state().ollama_blocks_gpu()
+                    });
+                if ollama_in_the_way {
+                    self.state().phase = "stopping ollama";
+                    self.let_answers_finish(Backend::Ollama).await;
+                    let _ = self.step("Stopping Ollama", self.run_cmd("stop Ollama", &c.ollama.stop_cmd)).await;
+                    let mut st = self.state();
+                    st.ollama_up = false;
+                    st.ollama_ps.clear();
+                }
+                // After a wake: read Basalt's config (models, port) and key
+                // file before starting anything.
+                if self.state().basalt_last_discovery.is_none() {
+                    if let Err(e) = self.read_basalt_setup().await {
+                        warn!("could not read the Basalt setup: {e:#}");
+                    }
+                }
+                let bc = self.bc();
+                let id = match model {
+                    Some(m) => Some(self.basalt_canonical(m)),
+                    None => bc.models.first().map(|m| m.id.clone()),
+                };
+                let Some(id_ref) = id.as_deref() else {
+                    bail!("no Basalt model: none is configured and none was found in {} on the PC (see the proxy log)", c.basalt.config_path);
+                };
+                if bc.model(id_ref).is_none() {
+                    bail!("unknown Basalt model '{id_ref}' (known: {})", self.basalt_ids().join(", "));
+                }
+                if !self.basalt_alive_patient().await {
+                    self.state().phase = "starting basalt";
+                    let sup = Supervisor::Systemd { user: true, unit: format!("{BASALT_UNIT}.service") };
+                    let r = self
+                        .step_limited(
+                            "Starting Basalt",
+                            Some(c.basalt.ready_timeout_secs),
+                            self.start_and_wait("Basalt", &bc.start_command(), &sup, &c.basalt.url, c.basalt.ready_timeout_secs, || async {
+                                match self.probe_basalt().await {
+                                    BasaltProbe::Ready | BasaltProbe::Answering(_) => Ok(Wait::Up),
+                                    BasaltProbe::Unauthorized(code) => Err(anyhow!(
+                                        "Basalt rejected the proxy's API key (HTTP {code}): the proxy sends the key \
+                                         from [basalt] api_key_file on the PC, and its server uses another one"
+                                    )),
+                                    BasaltProbe::HostRefused(why) => Err(anyhow!(
+                                        "Basalt refuses the host name in [basalt] url ({}): {why}. Use the PC's IP \
+                                         address in [basalt] url, or add the name to \"allowed-host\" in Basalt's \
+                                         server config",
+                                        self.cfg.basalt.url
+                                    )),
+                                    BasaltProbe::NotBasalt => Err(anyhow!(
+                                        "something else answers on {} but is not Basalt (its /health has no \
+                                         \"service\": \"basalt\"). Strata defaults to the same port: stop it, or \
+                                         give Basalt its own port in its config and [basalt] url",
+                                        self.cfg.basalt.url
+                                    )),
+                                    BasaltProbe::Down(why) => Ok(Wait::Down(why)),
+                                }
+                            }),
+                        )
+                        .await;
+                    if let Err(e) = r {
+                        if let Err(stop) = self.stop_basalt().await {
+                            debug!("stopping the failed Basalt instance: {stop:#}");
+                        }
+                        return Err(e);
+                    }
+                }
+                self.refresh_basalt().await;
+                // Load the asked-for model (or, with none asked for, the first
+                // one when nothing is loaded yet): Basalt's router swaps it in.
+                let target = {
+                    let st = self.state();
+                    match model {
+                        Some(_) => id.clone(),
+                        None => st.basalt_loaded.first().cloned().or_else(|| id.clone()),
+                    }
+                };
+                if let Some(want_id) = target.as_deref() {
+                    if !self.state().basalt_loaded.iter().any(|m| m == want_id) {
+                        self.state().basalt_loading = Some(want_id.to_string());
+                        let loaded = self
+                            .step_limited(&format!("Loading {want_id} into memory"), Some(c.basalt.ready_timeout_secs), self.basalt_load_model(want_id))
+                            .await;
+                        self.state().basalt_loading = None;
+                        // Not fatal (e.g. the GPU is still busy): a request then
+                        // waits for Basalt itself.
+                        if let Err(e) = loaded {
+                            warn!("loading the Basalt model: {e:#}");
+                        }
+                    }
+                }
+                let mut st = self.state();
+                st.basalt_up = true;
+                st.basalt_last_used = Some(Instant::now());
+                drop(st);
+                return Ok(());
+            }
         }
         self.say("Ready.");
         Ok(())
@@ -2421,7 +3271,7 @@ impl Controller {
             info!("eject: keep-awake is on, the PC stays awake");
             return;
         }
-        if st.host_up && !st.ollama_holds_model() && st.strata_loaded.is_none() {
+        if st.host_up && !st.ollama_holds_model() && st.strata_loaded.is_none() && st.basalt_loaded.is_empty() {
             info!("eject: suspending {} in {}s unless something new is loaded", self.cfg.pc.name, c.eject_grace_secs);
             st.eject_suspend_at = Some(Instant::now() + Duration::from_secs(c.eject_grace_secs));
         }
@@ -2472,6 +3322,9 @@ impl Controller {
             if self.cfg.strata.enabled && !self.sc().stop_cmd_for(running.as_deref()).trim().is_empty() {
                 let _ = self.step("Stopping Strata", self.stop_strata()).await;
             }
+            if self.cfg.basalt.enabled && self.state().basalt_up {
+                let _ = self.step("Stopping Basalt", self.stop_basalt()).await;
+            }
         }
         if !force && self.state().inflight > 0 {
             info!("a request arrived while stopping services; not suspending");
@@ -2485,8 +3338,10 @@ impl Controller {
             let mut st = self.state();
             st.ollama_up = false;
             st.strata_up = false;
+            st.basalt_up = false;
             st.ollama_ps.clear();
             st.strata_loaded = None;
+            st.basalt_loaded.clear();
         }
         // The SSH session usually dies as the machine goes down; that's expected.
         if let Err(e) = self.remote.run(&c.power.suspend_cmd, Duration::from_secs(20)).await {
@@ -2619,13 +3474,26 @@ impl Controller {
                 }
             };
         }
+        // Basalt's config (models, port) and key file: on every wake, and every 10 min while awake.
+        let due_b = self.reads_basalt_setup() && self.state().basalt_last_discovery.is_none_or(|t| t.elapsed() >= PRESET_REFRESH);
+        if due_b {
+            discovery_ok &= match self.read_basalt_setup().await {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!("could not read the Basalt setup: {e:#}");
+                    false
+                }
+            };
+        }
         let o = c.ollama.enabled && self.refresh_ollama().await;
         // Strata answering 503 (its engine restarting) is up, just not ready.
         let s = self.cfg.strata.enabled && (self.refresh_strata().await || self.strata_alive().await);
         if s {
             self.update_strata_health(Duration::from_secs(5)).await;
         }
+        let b = self.cfg.basalt.enabled && self.refresh_basalt().await;
         let mut idle_ejected: Option<String> = None;
+        let mut idle_ejected_basalt: Vec<String> = Vec::new();
         let should_suspend = {
             let mut st = self.state();
             // A backend busy with a request may answer health checks slowly;
@@ -2652,6 +3520,16 @@ impl Controller {
                 st.strata_live.clear();
                 st.strata_warm = false;
             }
+            if b {
+                st.basalt_fails = 0;
+            } else if self.cfg.basalt.enabled && st.basalt_up && !busy {
+                st.basalt_fails += 1;
+            }
+            if !b && (!st.basalt_up || st.basalt_fails >= DOWN_AFTER_FAILED_POLLS) {
+                st.basalt_up = false;
+                st.basalt_loaded.clear();
+                st.basalt_statuses.clear();
+            }
             if let (Some(m), Some(t)) = (&st.strata_loaded, st.strata_last_used) {
                 let limit = match st.strata_keep {
                     Some(KeepAlive::Forever) => None,
@@ -2665,8 +3543,23 @@ impl Controller {
                     st.strata_keep = None;
                 }
             }
+            if !st.basalt_loaded.is_empty() {
+                let any_expired = st.basalt_last_used.is_some_and(|t| {
+                    let limit = match st.basalt_keep {
+                        Some(KeepAlive::Forever) => None,
+                        Some(KeepAlive::For(d)) => Some(d),
+                        Some(KeepAlive::Unload) | None => Some(Duration::from_secs(self.bc().idle_unload_secs_for(&st.basalt_loaded[0]))),
+                    };
+                    limit.is_some_and(|l| st.inflight == 0 && t.elapsed() >= l)
+                });
+                if any_expired {
+                    info!("Basalt unused: reporting its loaded model(s) as ejected");
+                    idle_ejected_basalt = std::mem::take(&mut st.basalt_loaded);
+                    st.basalt_keep = None;
+                }
+            }
             st.update_idle();
-            let nothing_loaded = !st.ollama_holds_model() && st.strata_loaded.is_none();
+            let nothing_loaded = !st.ollama_holds_model() && st.strata_loaded.is_none() && st.basalt_loaded.is_empty();
             if !nothing_loaded {
                 st.eject_suspend_at = None;
             }
@@ -2694,6 +3587,9 @@ impl Controller {
         if let Some(m) = idle_ejected {
             self.strata_unload_model(Some(&m)).await;
         }
+        if !idle_ejected_basalt.is_empty() {
+            self.basalt_unload_model(&idle_ejected_basalt).await;
+        }
         if should_suspend {
             self.suspend_locked(false).await;
         }
@@ -2711,6 +3607,11 @@ impl Controller {
             "host_up": st.host_up,
             "ollama_up": st.ollama_up,
             "strata_up": st.strata_up,
+            "basalt_up": st.basalt_up,
+            "basalt_loaded": st.basalt_loaded,
+            "basalt_loading": st.basalt_loading.is_some(),
+            "basalt_loading_model": st.basalt_loading,
+            "basalt_ready": st.basalt_up && !st.basalt_loaded.is_empty(),
             "phase": st.phase,
             "woken_by_proxy": st.cache.woken_by_proxy,
             "inflight": st.inflight,
@@ -2719,10 +3620,11 @@ impl Controller {
             "strata_running": st.strata_running,
             "strata_loading": st.strata_loading.is_some(),
             "strata_ready": st.strata_up && st.strata_warm && st.strata_loading.is_none(),
-            // Models that answer right away: Ollama's loaded ones, and Strata's
-            // once its weights are loaded.
+            // Models that answer right away: Ollama's loaded ones, Strata's
+            // once its weights are loaded, and Basalt's loaded ones.
             "ready_models": st.ollama_ps.iter().filter_map(|m| m.get("name").cloned())
                 .chain(st.strata_loaded.clone().filter(|_| st.strata_up && st.strata_warm && st.strata_loading.is_none()).map(Value::from))
+                .chain(st.basalt_loaded.clone().filter(|_| st.basalt_up).into_iter().map(Value::from))
                 .collect::<Vec<_>>(),
             "strata_loading_model": st.strata_loading,
             "strata_keep_alive": match st.strata_keep {
@@ -2742,6 +3644,7 @@ impl Controller {
             "cached_models": {
                 "ollama": st.cache.ollama_models.iter().filter_map(|m| m.get("name").cloned()).collect::<Vec<_>>(),
                 "strata": self.sc().models.iter().map(|m| json!(m.id)).collect::<Vec<_>>(),
+                "basalt": self.bc().models.iter().map(|m| json!(m.id)).collect::<Vec<_>>(),
             }
         })
     }
@@ -2907,5 +3810,61 @@ mod tests {
         assert!(st.idle_since.is_none());
         st.mark_down();
         assert!(st.strata_loaded.is_none() && !st.host_up);
+    }
+
+    #[test]
+    fn basalt_configs_read_like_basalt_does() {
+        // `//` comments are allowed outside strings; a `//` inside a string is data.
+        let text = r#"{
+            // one model, 262K
+            "version": 2,
+            "models": [
+                {"model": "/mnt/SSD/basalt-models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "max-context": 262144},
+                {"model": "models/Big 128K.basalt"}  // no alias: the file name is the alias
+            ],
+            "server": {"host": "0.0.0.0", "port": 8080}
+        }"#;
+        let (found, port) = parse_basalt_config(text).unwrap();
+        assert_eq!(port, Some(8080));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].alias, "qwen4");
+        assert_eq!(found[0].context, Some(262144));
+        assert_eq!(found[1].alias, "Big 128K");
+        assert_eq!(found[1].context, None);
+        let kept = strip_json_comments(r#"{"a": "http://x//y"} // note"#);
+        assert!(kept.contains("http://x//y"), "{kept}");
+        assert_eq!(parse_basalt_config("not json"), None);
+        assert_eq!(parse_basalt_config(r#"{"version": 2}"#), None); // no models: refused
+    }
+
+    #[test]
+    fn basalt_effective_models_carry_aliases() {
+        let base = BasaltConfig::default();
+        let found = vec![
+            FoundBasalt { alias: "qwen4".into(), context: Some(262144) },
+            FoundBasalt { alias: "Big 128K".into(), context: None },
+        ];
+        let bc = effective_basalt(&base, &found);
+        let ids: Vec<&str> = bc.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["qwen4", "Big-128K"]);
+        assert_eq!(bc.served("qwen4"), "qwen4");
+        assert_eq!(bc.served("Big-128K"), "Big 128K");
+        assert_eq!(bc.models[1].name.as_deref(), Some("Big 128K"));
+        assert_eq!(bc.models[0].context, Some(262144));
+        assert!(bc.models.iter().all(|m| m.discovered));
+        // A configured entry for the same alias wins (not duplicated).
+        let mut base2 = base.clone();
+        base2.models.push(BasaltModel {
+            id: "mine".into(),
+            params: Default::default(),
+            idle_unload_secs: Some(60),
+            served_id: Some("qwen4".into()),
+            discovered: false,
+            name: None,
+            context: None,
+        });
+        let bc2 = effective_basalt(&base2, &found);
+        assert_eq!(bc2.models.len(), 2);
+        assert_eq!(bc2.models[0].idle_unload_secs, Some(60));
     }
 }

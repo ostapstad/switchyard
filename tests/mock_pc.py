@@ -6,6 +6,7 @@
 - HTTP :17000    control: POST /ctl/{ollama,strata}/{start,stop}, POST /ctl/suspend
 - HTTP :17434    mock Ollama (only while its "service" runs)
 - HTTP :17080    mock Strata, OpenAI-compatible (only while its "service" runs)
+- HTTP :17081    mock Basalt, router-style (only while its "service" runs)
 """
 import json, socket, threading, time, sys
 _dumps = json.dumps
@@ -21,7 +22,10 @@ state = {"awake": False, "loaded": set(), "strata_model": STRATA_MODEL,
          "ctx": {}, "ollama_loads": 0, "pulled": [],
          "strata_mode": "v02", "strata_is_loaded": False, "strata_loads": 0, "strata_unloads": 0,
          "strata_token": 0, "strata_profile": None,
+         "basalt_loaded": set(), "basalt_loads": 0, "basalt_unloads": 0,
          "ollama_gen": {}}
+BASALT_MODELS = {"qwen4": 262144, "deepseek": 1048576}   # alias -> context (its config file lists the same)
+BASALT_KEY = "e2e-basalt-key"
 UNLOAD_SECS = 3   # like Ollama: an eject is answered at once, the model unloads in the background
 # Strata 0.2 profiles (`strata runtime start --profile NAME`) and the model each serves
 STRATA_PROFILES = {"flash": "qwen3.8-flash-next", "launch-coder": "qwen3.8-flash-next-coder", "failing": "qwen-failing",
@@ -284,6 +288,102 @@ class Strata(Quiet):
                     alive=lambda: state["strata_token"] == token and "strata" in running)
 
 
+def basalt_model_list():
+    return [{"id": alias, "object": "model", "created": 0, "owned_by": "basalt",
+             "status": {"value": "loaded" if alias in state["basalt_loaded"] else "unloaded"},
+             "context_length": ctx, "meta": {"n_ctx": ctx},
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
+            for alias, ctx in BASALT_MODELS.items()]
+
+
+def basalt_swap(alias):
+    """The router: one model loaded at a time (max-loaded-models: 1)."""
+    if alias not in state["basalt_loaded"]:
+        state["basalt_loaded"] = {alias}
+        state["basalt_loads"] += 1
+        log("basalt loaded", alias)
+
+
+class Basalt(Quiet):
+    """Basalt's server: a router over its config's models, with an API key."""
+    def wrong_key(self):
+        auth = self.headers.get("Authorization") or ""
+        given = auth[7:] if auth.lower().startswith("bearer ") else self.headers.get("x-api-key")
+        if given == BASALT_KEY:
+            return False
+        self.send_json({"error": {"type": "authentication_error", "message": "missing or wrong API key"}}, 401)
+        return True
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.send_json({"status": "ok", "service": "basalt", "api_key": True,
+                                   "loaded": bool(state["basalt_loaded"]), "loading": False,
+                                   "loaded_models": sorted(state["basalt_loaded"]),
+                                   "model": next(iter(state["basalt_loaded"]), "qwen4")})
+        if self.wrong_key():
+            return
+        if self.path == "/v1/models":
+            return self.send_json({"object": "list", "data": basalt_model_list(), "models": basalt_model_list()})
+        if self.path.startswith("/v1/models/"):
+            alias = self.path.split("/v1/models/", 1)[1]
+            row = next((m for m in basalt_model_list() if m["id"] == alias), None)
+            return self.send_json(row) if row else self.send_json({"error": {"message": "model not found"}}, 404)
+        if self.path == "/metrics":
+            loaded = sorted(state["basalt_loaded"])
+            return self.send_json({"live": {"tok_s": 41.2, "generated": 123}, "loaded_models": loaded,
+                                   "queue_limits": {"waiting": 0}})
+        if self.path == "/v1/status":
+            return self.send_json({"service": "basalt", "startup": {"state": "ready"}, "models": basalt_model_list()})
+        self.send_json({"error": "nope"}, 404)
+
+    def do_POST(self):
+        req = self.body()
+        if self.wrong_key():
+            return
+        if self.path in ("/v1/load", "/v1/unload"):
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self.send_json({"error": {"message": "send application/json"}}, 415)
+            alias = req.get("model")
+            if alias is not None and alias not in BASALT_MODELS:
+                return self.send_json({"error": {"message": "model not found"}}, 404)
+            if self.path == "/v1/load":
+                basalt_swap(alias or next(iter(BASALT_MODELS)))
+                return self.send_json({"status": "loaded"})
+            targets = {alias} if alias else set(state["basalt_loaded"])
+            if targets & state["basalt_loaded"]:
+                state["basalt_unloads"] += 1
+            state["basalt_loaded"] -= targets
+            log("basalt unloaded", ", ".join(sorted(targets)) or "(none)")
+            return self.send_json({"status": "unloaded"})
+        if self.path == "/v1/messages":
+            alias = req.get("model") or "qwen4"
+            if req.get("stream"):
+                chunks = ['event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"' + alias + '"}}\n\n',
+                          'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello from basalt"}}\n\n',
+                          'data: {"type":"message_stop"}\n\n']
+                return self.stream("text/event-stream", chunks)
+            basalt_swap(alias if alias in BASALT_MODELS else "qwen4")
+            return self.send_json({"id": "msg_1", "type": "message", "role": "assistant", "model": alias,
+                                   "content": [{"type": "text", "text": "Hello from basalt"}],
+                                   "stop_reason": "end_turn", "usage": {"input_tokens": 4, "output_tokens": 3}})
+        if self.path != "/v1/chat/completions":
+            return self.send_json({"error": "nope"}, 404)
+        alias = req.get("model") or "qwen4"
+        if alias not in BASALT_MODELS:
+            return self.send_json({"error": {"message": "model not found"}}, 404)
+        basalt_swap(alias)
+        def chunk(delta, finish=None):
+            return "data: " + json.dumps({"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": alias,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}) + "\n\n"
+        if not req.get("stream"):
+            return self.send_json({"model": alias, "choices": [{"message": {"role": "assistant", "content": "Hello from basalt"},
+                                    "finish_reason": "stop"}], "usage": {"prompt_tokens": 4, "completion_tokens": 3},
+                                   "x_received": req, "x_headers": dict(self.headers)})
+        out = [chunk({"reasoning_content": "Let me think. "}), chunk({"content": "Hello"}), chunk({"content": " from basalt"}), chunk({}, "stop"),
+               "data: [DONE]\n\n"]
+        self.stream("text/event-stream", out)
+
+
 class Sshd:
     def __init__(self): self.sock = None
     def start(self):
@@ -304,7 +404,7 @@ class Sshd:
 sshd = Sshd()
 
 def bind(name):
-    cls, port = {"ollama": (Ollama, 17434), "strata": (Strata, 17080)}[name]
+    cls, port = {"ollama": (Ollama, 17434), "strata": (Strata, 17080), "basalt": (Basalt, 17081)}[name]
     ThreadingHTTPServer.allow_reuse_address = True
     srv = ThreadingHTTPServer(("127.0.0.1", port), cls)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -320,6 +420,11 @@ def start_service(name, model=None, profile=None):
         state["strata_profile"] = None
     log("service started:", name, model or "", f"(profile {profile})" if profile else "")
     if name == "ollama":
+        bind(name); running.add(name)
+        return True
+    if name == "basalt":
+        # Basalt listens at once; models load through its router on demand.
+        state["basalt_loaded"] = set()
         bind(name); running.add(name)
         return True
     state["strata_model"] = model or STRATA_MODEL
@@ -359,6 +464,7 @@ def stop_service(name, profile=None):
     srv = servers.pop(name, None)
     if srv: srv.shutdown(); srv.server_close(); log("service stopped:", name)
     if name == "ollama": state["loaded"].clear(); state["ctx"].clear()
+    if name == "basalt": state["basalt_loaded"] = set()
 
 
 def runtime_status(profile):
@@ -442,13 +548,15 @@ class Control(Quiet):
         u = urlsplit(self.path)
         if u.path == "/ctl/runtime_status":
             return self.send_json(runtime_status(parse_qs(u.query).get("profile", [""])[0]))
-        services = [n for n in ("ollama", "strata") if n in running]
+        services = [n for n in ("ollama", "strata", "basalt") if n in running]
         self.send_json({"awake": state["awake"], "services": services, "loaded": list(state["loaded"]),
                         "ollama_loads": state["ollama_loads"],
                         "strata_model": state["strata_model"] if "strata" in running else None,
                         "strata_profile": state.get("strata_profile") if "strata" in running else None,
                         "strata_is_loaded": strata_loaded() if "strata" in running else False,
                         "strata_loads": state["strata_loads"], "strata_unloads": state["strata_unloads"],
+                        "basalt_loaded": sorted(state["basalt_loaded"]) if "basalt" in running else [],
+                        "basalt_loads": state["basalt_loads"], "basalt_unloads": state["basalt_unloads"],
                         "silent_loads": state.get("silent_loads", 0)})
 
 

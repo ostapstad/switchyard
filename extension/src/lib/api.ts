@@ -31,6 +31,11 @@ export interface Status {
   strata_loading_model: string | null;
   strata_ready: boolean;
   strata_keep_alive: string | null;
+  basalt_up?: boolean;
+  basalt_loaded?: string[];
+  basalt_loading?: boolean;
+  basalt_loading_model?: string | null;
+  basalt_ready?: boolean;
   ready_models: string[];
   idle_for_secs: number | null;
   suspend_in_secs: number | null;
@@ -45,6 +50,7 @@ export interface Status {
 
 export interface Models {
   strata: string[];
+  basalt: string[];
   ollama: string[];
   all: string[];
   /** Presets shown under another name than their id ("Big 128K" for "Big-128K"). */
@@ -113,16 +119,16 @@ export async function getModels(): Promise<Models> {
   const r = await call("GET", "/proxy/models");
   if (!r.ok) throw new ProxyError(r.message);
   const b = r.body as unknown as Models;
-  return { strata: b.strata ?? [], ollama: b.ollama ?? [], all: b.all ?? [], names: b.names ?? {}, message: r.message };
+  return { strata: b.strata ?? [], basalt: b.basalt ?? [], ollama: b.ollama ?? [], all: b.all ?? [], names: b.names ?? {}, message: r.message };
 }
 
 /** Wake the PC; with a model (or backend) also start and load it. */
-export function wake(opts: { model?: string; backend?: "ollama" | "strata" | "none"; numCtx?: string }): Promise<Reply> {
+export function wake(opts: { model?: string; backend?: "ollama" | "strata" | "basalt" | "none"; numCtx?: string }): Promise<Reply> {
   return call("POST", "/proxy/wake", { model: opts.model, backend: opts.backend, num_ctx: opts.numCtx });
 }
 
-/** Eject a backend's model (Strata: the loaded one; Ollama: all of them without `model`). */
-export function eject(backend: "strata" | "ollama", model?: string): Promise<Reply> {
+/** Eject a backend's model (Strata/Basalt: the loaded one(s); Ollama: all of them without `model`). */
+export function eject(backend: "strata" | "basalt" | "ollama", model?: string): Promise<Reply> {
   return call("POST", "/proxy/eject", { backend, model });
 }
 
@@ -138,6 +144,11 @@ export async function ejectAll(s?: Status): Promise<Reply> {
     const r = await eject("strata");
     parts.push(r);
     if (r.ok) names.push(st.strata_loaded);
+  }
+  if (st.basalt_loaded && st.basalt_loaded.length) {
+    const r = await eject("basalt");
+    parts.push(r);
+    if (r.ok) names.push(...st.basalt_loaded);
   }
   if (st.ollama_loaded.length) {
     const r = await eject("ollama");
@@ -178,16 +189,26 @@ export function title(models: Models | undefined, id: string): string {
 export type ModelState = "ready" | "loading" | "running" | "idle";
 
 /** What a model is doing right now, from the status. */
-export function modelState(s: Status | undefined, id: string, backend: "strata" | "ollama"): ModelState {
+export function modelState(s: Status | undefined, id: string, backend: "strata" | "basalt" | "ollama"): ModelState {
   if (!s) return "idle";
   if (s.ready_models.includes(id)) return "ready";
   if (backend === "strata") {
     if (s.strata_loading_model === id || (s.strata_loading && s.strata_running === id)) return "loading";
     if (s.strata_running === id) return "running";
+  } else if (backend === "basalt") {
+    if (s.basalt_loading_model === id) return "loading";
   } else if (s.ollama_loaded.includes(id)) {
     return "ready";
   }
   return "idle";
+}
+
+/** Basalt's /metrics, via the proxy (older proxies: absent). Metrics fields are Basalt's own. */
+export async function getBasaltMetrics(): Promise<Record<string, unknown>> {
+  const r = await call("GET", "/proxy/basalt-metrics");
+  if (!r.ok) throw new ProxyError(r.message);
+  const m = r.body.metrics;
+  return m && typeof m === "object" ? (m as Record<string, unknown>) : r.body;
 }
 
 export function humanSecs(s: number): string {
@@ -202,6 +223,7 @@ export function headline(s: Status): string {
   if (s.strata_loading_model) return `Loading ${s.strata_loading_model}`;
   if (s.phase && s.phase !== "idle") return cap(s.phase);
   if (s.strata_loaded) return s.strata_loaded;
+  if (s.basalt_loaded && s.basalt_loaded.length) return s.basalt_loaded.join(", ");
   if (s.ollama_loaded.length) return s.ollama_loaded.join(", ");
   return "Awake";
 }
