@@ -1023,7 +1023,8 @@ async fn eject_basalt(ctl: Ctl, q: ControlQuery) -> Response {
     ctl.after_eject();
     let msg = format!("⏏️ {} ejected.{}", targets.join(", "), after_eject_note(&ctl));
     let ctl2 = ctl.clone();
-    tokio::spawn(async move { ctl2.basalt_unload_model(&targets).await });
+    let unload = targets.clone();
+    tokio::spawn(async move { ctl2.basalt_unload_model(&unload).await });
     reply(StatusCode::OK, json!({ "status": "ejected", "backend": "basalt", "models": targets }), msg, q.text())
 }
 

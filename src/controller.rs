@@ -3624,7 +3624,7 @@ impl Controller {
             // once its weights are loaded, and Basalt's loaded ones.
             "ready_models": st.ollama_ps.iter().filter_map(|m| m.get("name").cloned())
                 .chain(st.strata_loaded.clone().filter(|_| st.strata_up && st.strata_warm && st.strata_loading.is_none()).map(Value::from))
-                .chain(st.basalt_loaded.clone().filter(|_| st.basalt_up).into_iter().map(Value::from))
+                .chain(st.basalt_loaded.clone().into_iter().filter(|_| st.basalt_up).map(Value::from))
                 .collect::<Vec<_>>(),
             "strata_loading_model": st.strata_loading,
             "strata_keep_alive": match st.strata_keep {
