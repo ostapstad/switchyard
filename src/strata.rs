@@ -428,7 +428,12 @@ async fn handle(State(ctl): State<Ctl>, method: Method, uri: Uri, headers: Heade
 
     // Streaming chats always go through the progress path: even when Strata
     // looks ready it may answer 503 for a while (its engine restarting).
-    let show_progress = streaming && path.ends_with("/chat/completions") && ctl.cfg.ui.stream_wake_progress;
+    // The Responses API gets the same treatment: Open WebUI passes a
+    // chat-completions chunk (one without a `type` field) through its
+    // Responses converter untouched, so the same reasoning_content chunks
+    // show as thinking there too.
+    let responses = path.ends_with("/responses");
+    let show_progress = streaming && (path.ends_with("/chat/completions") || responses) && ctl.cfg.ui.stream_wake_progress;
 
     if !show_progress {
         if let Err(e) = ctl.ensure_ready(Backend::Strata, model.as_deref()).await {

@@ -258,6 +258,29 @@ class Strata(Quiet):
             if req.get("model") != "flux-mini":
                 return self.send_json({"error": {"message": "no image model"}}, 404)
             return self.send_json({"created": 1, "data": [{"b64_json": "iVBORw0KGgo="}]})
+        if self.path == "/v1/responses":
+            if strata_busy(self):
+                return
+            if not strata_loaded():
+                state["silent_loads"] = state.get("silent_loads", 0) + 1   # a load the proxy didn't show
+            strata_autoload()
+            def ev(t, d):
+                return "event: " + t + "\ndata: " + json.dumps(d) + "\n\n"
+            if not req.get("stream"):
+                return self.send_json({"id": "resp_1", "object": "response", "model": state["strata_model"],
+                                       "status": "completed",
+                                       "output": [{"type": "message", "role": "assistant",
+                                                   "content": [{"type": "output_text", "text": "Hello from strata"}]}],
+                                       "usage": {"input_tokens": 4, "output_tokens": 3}, "x_received": req,
+                                       "x_headers": dict(self.headers)})
+            out = [ev("response.created", {"type": "response.created", "response": {"id": "resp_1", "model": state["strata_model"], "status": "in_progress"}}),
+                   ev("response.output_text.delta", {"type": "response.output_text.delta", "delta": "Hello", "output_index": 0, "item_id": "msg_1", "content_index": 0}),
+                   ev("response.output_text.delta", {"type": "response.output_text.delta", "delta": " from strata", "output_index": 0, "item_id": "msg_1", "content_index": 0}),
+                   ev("response.completed", {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "usage": {"input_tokens": 4, "output_tokens": 3}}})]
+            token = state["strata_token"]   # a stop or restart ends the answer, as killing the server does
+            self.stream("text/event-stream", out, state.get("chunk_delay", 0.02),
+                        alive=lambda: state["strata_token"] == token and "strata" in running)
+            return
         if self.path != "/v1/chat/completions":
             return self.send_json({"error": "nope"}, 404)
         # like Strata: any model name is answered (with the model it serves)
@@ -366,6 +389,25 @@ class Basalt(Quiet):
             return self.send_json({"id": "msg_1", "type": "message", "role": "assistant", "model": alias,
                                    "content": [{"type": "text", "text": "Hello from basalt"}],
                                    "stop_reason": "end_turn", "usage": {"input_tokens": 4, "output_tokens": 3}})
+        if self.path == "/v1/responses":
+            alias = req.get("model") or "qwen4"
+            if alias not in BASALT_MODELS:
+                return self.send_json({"error": {"message": "model not found"}}, 404)
+            basalt_swap(alias)
+            def ev(t, d):
+                return "event: " + t + "\ndata: " + json.dumps(d) + "\n\n"
+            if not req.get("stream"):
+                return self.send_json({"id": "resp_1", "object": "response", "model": alias, "status": "completed",
+                                       "output": [{"type": "message", "role": "assistant",
+                                                   "content": [{"type": "output_text", "text": "Hello from basalt"}]}],
+                                       "usage": {"input_tokens": 4, "output_tokens": 3},
+                                       "x_received": req, "x_headers": dict(self.headers)})
+            out = [ev("response.created", {"type": "response.created", "response": {"id": "resp_1", "model": alias, "status": "in_progress"}}),
+                   ev("response.output_text.delta", {"type": "response.output_text.delta", "delta": "Hello", "output_index": 0, "item_id": "msg_1", "content_index": 0}),
+                   ev("response.output_text.delta", {"type": "response.output_text.delta", "delta": " from basalt", "output_index": 0, "item_id": "msg_1", "content_index": 0}),
+                   ev("response.completed", {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "usage": {"input_tokens": 4, "output_tokens": 3}}})]
+            self.stream("text/event-stream", out)
+            return
         if self.path != "/v1/chat/completions":
             return self.send_json({"error": "nope"}, 404)
         alias = req.get("model") or "qwen4"

@@ -496,7 +496,7 @@ pub struct State {
     basalt_fails: u32,
 }
 
-/// What Strata's /v1/models answered.
+/// What Strata's /health answered.
 enum StrataProbe {
     Ready,
     /// Answers, but not 2xx (503 while its engine restarts, 404, …).
@@ -508,6 +508,10 @@ enum StrataProbe {
     HostRefused(String),
     /// No HTTP answer at all.
     Down(String),
+    /// Something answers, but it is not Strata: Basalt defaults to the same
+    /// port and lists its models as `"owned_by": "basalt"` (or the proxy
+    /// knows Basalt runs on that port, so even a 401 is Basalt's).
+    NotStrata,
 }
 
 /// What Basalt's /health answered.
@@ -1761,10 +1765,11 @@ impl Controller {
         }
     }
 
-    /// Strata's server is up: it answers at all. A 503 (its engine restarting)
+    /// Strata's server is up: it answers at all, and what answers is Strata
+    /// (Basalt holds the same default port). A 503 (its engine restarting)
     /// counts as up; strata_forward waits that out, visibly.
     async fn strata_alive(&self) -> bool {
-        !matches!(self.probe_strata().await, StrataProbe::Down(_))
+        !matches!(self.probe_strata().await, StrataProbe::Down(_) | StrataProbe::NotStrata)
     }
 
     /// Like strata_alive, but a Strata the proxy saw running gets a few more
@@ -1791,9 +1796,42 @@ impl Controller {
         false
     }
 
+    /// Whether [strata] url and [basalt] url point at the same host:port. They
+    /// default to the same port, and only one server can listen there: while
+    /// the proxy knows Basalt runs on it, an answer that carries no
+    /// fingerprint (a keyed Basalt 401s before it can identify itself) is
+    /// Basalt's too.
+    fn strata_basalt_share_port(&self) -> bool {
+        let (Ok(a), Ok(b)) = (reqwest::Url::parse(&self.cfg.strata.url), reqwest::Url::parse(&self.cfg.basalt.url)) else {
+            return false;
+        };
+        a.host_str().is_some_and(|h| b.host_str().is_some_and(|h2| h.eq_ignore_ascii_case(h2)))
+            && a.port_or_known_default() == b.port_or_known_default()
+    }
+
+    /// What answers on Strata's port. Strata and Basalt default to the same
+    /// port, so the answer is checked for who it is: Basalt lists its models
+    /// as `"owned_by": "basalt"`, and while the proxy knows Basalt runs on
+    /// this port, an answer without a fingerprint (a keyed Basalt 401s before
+    /// it can identify itself) is Basalt's too.
     async fn probe_strata(&self) -> StrataProbe {
+        let basalt_there = self.state().basalt_up && self.strata_basalt_share_port();
         match self.strata_req(&self.probe, reqwest::Method::GET, "/v1/models").send().await {
-            Ok(r) if r.status().is_success() => StrataProbe::Ready,
+            Ok(r) if r.status().is_success() => {
+                let v: Value = r.json().await.unwrap_or_default();
+                let basalt = v
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rows| rows.iter().any(|m| m.get("owned_by").and_then(Value::as_str) == Some("basalt")));
+                if basalt {
+                    StrataProbe::NotStrata
+                } else {
+                    StrataProbe::Ready
+                }
+            }
+            // A keyed Basalt answers 401 before its fingerprint: while the
+            // proxy knows Basalt runs on this port, that 401 is its.
+            Ok(_) if basalt_there => StrataProbe::NotStrata,
             Ok(r) if r.status().as_u16() == 403 => {
                 let text = r.text().await.unwrap_or_default();
                 if text.contains("DNS rebinding") {
@@ -2130,13 +2168,22 @@ impl Controller {
 
     /// Strata's `GET /health` (no key needed): `Some(true)` when its model is
     /// in memory, `Some(false)` when not (unloaded, a `lazy_load` start, the
-    /// engine restarting), `None` when it doesn't answer in time.
+    /// engine restarting), `None` when it doesn't answer in time — or when
+    /// what answers is Basalt: it holds the same default port and its
+    /// /health has a `loaded` field of its own.
     async fn strata_health(&self, timeout: Duration) -> Option<bool> {
         let r = self.strata_req(&self.probe, reqwest::Method::GET, "/health").timeout(timeout).send().await.ok()?;
-        match r.status().as_u16() {
-            200 => r.json::<Value>().await.ok()?.get("loaded").and_then(Value::as_bool),
-            503 => Some(false),
-            _ => None,
+        let code = r.status().as_u16();
+        if !matches!(code, 200..=299 | 503) {
+            return None;
+        }
+        let v: Value = r.json().await.unwrap_or_default();
+        if v.get("service").and_then(Value::as_str) == Some("basalt") {
+            return None;
+        }
+        match code {
+            c if (200..300).contains(&c) => v.get("loaded").and_then(Value::as_bool),
+            _ => Some(false),
         }
     }
 
@@ -2237,6 +2284,14 @@ impl Controller {
             .and_then(|d| d.get("data"))
             .and_then(Value::as_array)
             .cloned();
+        // Basalt holds the same default port and answers /v1/models, but its
+        // rows are Basalt's, not Strata's: never cache them as Strata's.
+        if let Some(list) = models.as_mut() {
+            list.retain(|m| m.get("owned_by").and_then(Value::as_str) != Some("basalt"));
+            if list.is_empty() {
+                return false;
+            }
+        }
         // Strata 0.2 marks each model "loaded" or "unloaded" (after /v1/unload or
         // its own idle unload). Note which, then keep only the lasting metadata.
         let unloaded: Vec<String> = models
@@ -2289,6 +2344,12 @@ impl Controller {
                 .filter(|id| !aliases.iter().any(|(a, _)| a == id))
                 .collect();
             let mut aliases_changed = false;
+            // Rows Basalt answered on the shared port are never Strata's: drop
+            // them (an older proxy may have cached them).
+            if st.cache.strata_models.iter().any(|e| e.get("owned_by").and_then(Value::as_str) == Some("basalt")) {
+                st.cache.strata_models.retain(|e| e.get("owned_by").and_then(Value::as_str) != Some("basalt"));
+                aliases_changed = true;
+            }
             // Forget aliases the model no longer has (and their cached entries).
             if let Some(p) = &primary {
                 let stale: Vec<String> = st
@@ -3073,6 +3134,12 @@ impl Controller {
                                         debug!("Strata is up but answered {code} (0 = busy); continuing");
                                         Ok(Wait::Up)
                                     }
+                                    StrataProbe::NotStrata => Err(anyhow!(
+                                        "something else answers on {} but is not Strata: Basalt defaults to \
+                                         the same port. Stop it, or give the two backends different ports \
+                                         ([strata] url / [basalt] url)",
+                                        self.cfg.strata.url
+                                    )),
                                     StrataProbe::Unauthorized(code) => Err(anyhow!(
                                         "Strata rejected the proxy's API key (HTTP {code}): the proxy sends the key \
                                          from the model's run config, and its server uses another one (e.g. \

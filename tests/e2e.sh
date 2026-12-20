@@ -126,6 +126,9 @@ check "Ollama /api/ps empty"  has "$(curl -s $P/api/ps)" '"models":\[\]'
 out=$(curl -s -H "$SAUTH" $S/v1/chat/completions -H 'Content-Type: application/json' -d "{\"model\":\"$SM\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"custom_field\":42}")
 check "non-streaming response"        has "$out" '"content":"Hello from strata"'
 check "unknown fields reach Strata"   has "$out" '"custom_field":42'
+out=$(curl -s -N -H "$SAUTH" $S/v1/responses -H 'Content-Type: application/json' -d "{\"model\":\"$SM\",\"stream\":true,\"input\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+check "responses API relayed"         has "$out" '"delta":"Hello"'
+check "  completes"                   has "$out" 'response.completed'
 check "status shows strata loaded"    has "$(curl -s -H "$AUTH" $P/proxy/status)" "\"strata_loaded\":\"$SM\""
 check "Ollama /v1/models has only Ollama" has "$(curl -s $P/v1/models)" "$OM"
 m=$(curl -s -H "$SAUTH" $S/v1/models)
@@ -777,7 +780,7 @@ check "running model learned with its key" waitfor 10 "has \"\$(curl -s -H \"\$A
 out=$(curl -s -N -H "$SAUTH" $S8/v1/chat/completions -H 'Content-Type: application/json' -d "{\"model\":\"$SM2\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
 check "  chat: no restart, no switch"     lacks "$out" 'Starting Strata\|Switching'
 check "  answer arrives"                  has "$out" '"content":" from strata"'
-check "disabled Ollama's cache forgotten" has "$(curl -s -H "$AUTH" $P8/proxy/status)" '"cached_models":{"ollama":\[\]'
+check "disabled Ollama's cache forgotten" test "$(curl -s -H "$AUTH" $P8/proxy/status | jget "len(d['cached_models']['ollama'])")" = 0
 check "a preheat of the disabled Ollama is refused" has "$(curl -s -X POST -H "$AUTH" "$P8/proxy/wake?backend=ollama&format=text")" 'Ollama is disabled in the proxy config'
 curl -s -X POST "$CTL/ctl/strata/stop" >/dev/null
 curl -s -X POST "$CTL/ctl/strata/start?profile=flash" >/dev/null
@@ -956,6 +959,9 @@ check "drop_params removed"        lacks "$r" 'drop_me'
 check "custom fields reach Basalt" has "$r" '"custom_field":42'
 r=$(curl -s -H "$BAUTH" $B/v1/messages -H 'Content-Type: application/json' -d '{"model":"qwen4","messages":[{"role":"user","content":"hi"}]}')
 check "Anthropic /v1/messages passes through" has "$r" 'Hello from basalt'
+out=$(curl -s -N -H "$BAUTH" $B/v1/responses -H 'Content-Type: application/json' -d '{"model":"deepseek","stream":true,"input":[{"role":"user","content":"hi"}]}')
+check "responses API: Basalt's events relayed" has "$out" 'response.completed'
+check "  answer arrives"                        has "$out" 'Hello'
 out=$(curl -s -N -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"deepseek","stream":true,"messages":[{"role":"user","content":"hi"}]}')
 check "router switch: answer arrives" has "$out" '"content":" from basalt"'
 check "  no server restart"        lacks "$out" 'Starting Basalt'
@@ -974,6 +980,44 @@ curl -s -H "$AUTH" -X POST "$P/proxy/wake?backend=basalt&model=deepseek" >/dev/n
 check "preheat loads through the router" waitfor 20 "has \"\$(curl -s -H \"\$AUTH\" $P/proxy/status)\" '\"ready_models\":\[\"deepseek\"\]'"
 check "/proxy/eject basalt"        has "$(curl -s -X POST -H "$AUTH" "$P/proxy/eject?backend=basalt&format=text")" '⏏️ deepseek ejected. AI PC sleeps in'
 check "  and the PC sleeps"        waitfor 10 "has \"\$(pc)\" '\"awake\":false'"
+# A Responses-API request wakes the PC like a chat does, and shows the wake as
+# thinking: Open WebUI passes the proxy's chat-completions chunks through its
+# Responses converter untouched (that is how the loading log reaches the chat).
+out=$(curl -s -N -H "$BAUTH" $B/v1/responses -H 'Content-Type: application/json' -d '{"model":"deepseek","stream":true,"input":[{"role":"user","content":"hi"}]}')
+check "responses wake: progress as thinking" has "$out" '"reasoning_content"'
+check "  PC waking shown"                    has "$out" 'Waking AI PC'
+check "  Basalt started"                     has "$out" 'Starting Basalt'
+check "  model loaded"                       has "$out" 'Loading deepseek into memory'
+check "  answer arrives"                     has "$out" 'Hello'
+check "  Basalt's events follow"             has "$out" 'response.completed'
 kill $PB 2>/dev/null || true
+
+echo "42. Strata and Basalt sharing one port: Strata's liveness tells them apart"
+# A proxy whose [strata] url is Basalt's port — the collision the two have by
+# default (both 8080). Without the fingerprint, Strata's probe accepted
+# Basalt's answers: a phantom "Stopping Strata" step on every Basalt request
+# and a "strata_up" that never went down while Basalt ran.
+sed -e 's|^listen = "127.0.0.1:18434"|listen = "127.0.0.1:18435"|' \
+    -e 's|^url = "http://127.0.0.1:17080"|url = "http://127.0.0.1:17081"|' \
+    -e 's|^listen = "127.0.0.1:18080"|listen = "127.0.0.1:18085"|' \
+    -e 's|^listen = "127.0.0.1:18091"|listen = "127.0.0.1:18095"|' \
+    tests/e2e.toml > target/e2e-crosstalk.toml
+grep -q 'url = "http://127.0.0.1:17081"' target/e2e-crosstalk.toml || fail "crosstalk test config"
+CONFIG_PATH=target/e2e-crosstalk.toml target/debug/switchyard > target/proxy-crosstalk.log 2>&1 & PC2=$!
+P=http://127.0.0.1:18435; B=http://127.0.0.1:18095
+waitfor 10 "curl -sf $P/ >/dev/null" || fail "crosstalk proxy did not start"
+curl -s -X POST -H "$AUTH" "$P/proxy/sleep" >/dev/null
+waitfor 15 "has \"\$(pc)\" '\"awake\":false'" || fail "sleep before crosstalk test"
+out=$(curl -s -N -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen4","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+check "basalt chat answered"           has "$out" '"content":" from basalt"'
+check "  no phantom Strata stop"       lacks "$out" 'Stopping Strata'
+check "  basalt up"                    has "$(curl -s -H "$AUTH" $P/proxy/status)" '"basalt_up":true'
+check "  strata not up"                has "$(curl -s -H "$AUTH" $P/proxy/status)" '"strata_up":false'
+sleep 3   # polls ran: Basalt keeps answering on the shared port
+check "strata still down after polls"  has "$(curl -s -H "$AUTH" $P/proxy/status)" '"strata_up":false'
+out=$(curl -s -N -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"deepseek","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+check "second basalt chat answered"    has "$out" '"content":" from basalt"'
+check "  still no phantom stop"        lacks "$out" 'Stopping Strata'
+kill $PC2 2>/dev/null || true
 
 echo "All $pass checks passed."

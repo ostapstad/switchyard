@@ -118,7 +118,7 @@ Ready.
 | Something fails | `✗ <step> failed after 4s: <reason>`, e.g. the crashed server's last log lines; the chat then gets the error |
 | Everything ready | nothing extra, just the answer |
 
-Progress needs a **streaming** request, which is Open WebUI's default. It covers Ollama chats and generations, Ollama's model downloads (as status lines in the download box) and Strata's chat completions. Other requests wait just as well, without the text.
+Progress needs a **streaming** request, which is Open WebUI's default. It covers Ollama chats and generations, Ollama's model downloads (as status lines in the download box) and Strata's and Basalt's streaming requests — with either API type, **Chat Completions** or **Responses**. Other requests wait just as well, without the text.
 
 ---
 
@@ -262,8 +262,8 @@ Admin Panel → Settings → **Connections**:
 | Connection | Settings |
 |---|---|
 | **Ollama API** | URL `http://<server-ip>:11434` (Key: `[ollama] client_api_key`, if you set one) |
-| **OpenAI API** (Strata) | URL `http://<server-ip>:8090/v1`, Auth **Bearer** with `[strata] client_api_key`, API type **Chat Completions**, Advanced → **Provider: llama.cpp** |
-| **OpenAI API** (Basalt) | URL `http://<server-ip>:8091/v1`, Auth **Bearer** with `[basalt] client_api_key`, API type **Chat Completions**, Advanced → **Provider: llama.cpp** |
+| **OpenAI API** (Strata) | URL `http://<server-ip>:8090/v1`, Auth **Bearer** with `[strata] client_api_key`, API type **Chat Completions** or **Responses**, Advanced → **Provider: llama.cpp** |
+| **OpenAI API** (Basalt) | URL `http://<server-ip>:8091/v1`, Auth **Bearer** with `[basalt] client_api_key`, API type **Chat Completions** or **Responses**, Advanced → **Provider: llama.cpp** |
 
 - **Remove any direct connection to the PC's Ollama or Strata.** Otherwise models appear twice, and that copy bypasses the proxy.
 - **Provider: llama.cpp** gives Strata's and Basalt's models the Loaded indicator, Eject and Load. With "Default", ejecting fails.

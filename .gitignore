@@ -2,3 +2,5 @@
 /target
 /ssh
 /config.toml
+
+__pycache__/
