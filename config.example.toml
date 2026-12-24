@@ -59,7 +59,7 @@ client_api_key = "<openssl rand -hex 32>"    # Open WebUI must send this (connec
 # config_path = "~/Projects/Basalt-Ampere/basalt_config.json"  # its config file (models read from there)
 # auto_discover = true                        # every model in its config file is a model (like Strata presets)
 # api_key_file = "<file on the PC>"           # Basalt's --api-key-file key: passed at start, read on discovery
-# start_cmd / stop_cmd unset: a transient systemd user unit (switchyard-basalt) running `basalt serve --config …`
+# start_cmd / stop_cmd unset: `basalt serve --config …` started detached over plain SSH (log: switchyard-basalt.log next to the config)
 ready_timeout_secs = 900                     # start + router load limit
 idle_unload_secs = 1800                      # treat as ejected after 30 min unused
 # unload_on_eject = true                     # an eject also frees VRAM (POST /v1/unload)

@@ -1,7 +1,7 @@
 //! Tracks the AI PC's state and drives every transition: wake-on-LAN, starting and
 //! stopping Ollama/Strata, loading models, and suspending the PC when idle.
 
-use crate::config::{model_id, preset_profile, BasaltConfig, BasaltModel, Config, StrataConfig, StrataModel, BASALT_UNIT};
+use crate::config::{model_id, preset_profile, BasaltConfig, BasaltModel, Config, StrataConfig, StrataModel};
 use crate::remote::{ExitError, Remote};
 use crate::wol;
 use anyhow::{anyhow, bail, Context, Result};
@@ -709,21 +709,32 @@ pub fn fmt_secs(s: u64) -> String {
 }
 
 /// The unit a start command starts, if it is a `systemctl [--user] start <unit>`
-/// command: `(user, unit)`. Lets the proxy notice a service that dies while
-/// starting, instead of waiting for its port until the timeout.
+/// or a `systemd-run [--user] … --unit=<unit> …` command: `(user, unit)`. Lets
+/// the proxy notice a service that dies while starting, instead of waiting for
+/// its port until the timeout.
 fn systemd_unit(cmd: &str) -> Option<(bool, String)> {
     let toks: Vec<&str> = cmd
         .split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|')
         .map(|t| t.trim_matches(|c| c == '\'' || c == '"'))
         .filter(|t| !t.is_empty())
         .collect();
-    let i = toks.iter().position(|t| *t == "systemctl" || t.ends_with("/systemctl"))?;
+    let named = |unit: &str| {
+        let ok = unit.chars().all(|c| c.is_ascii_alphanumeric() || "@._-:\\".contains(c));
+        ok.then(|| unit.to_string())
+    };
+    if let Some(i) = toks.iter().position(|t| *t == "systemctl" || t.ends_with("/systemctl")) {
+        let rest = &toks[i + 1..];
+        let user = rest.contains(&"--user");
+        let s = rest.iter().position(|t| *t == "start" || *t == "restart")?;
+        let unit = rest[s + 1..].iter().find(|t| !t.starts_with('-'))?;
+        return named(unit).map(|u| (user, u));
+    }
+    // `systemd-run --unit=<unit>`: what the default Basalt start command runs.
+    let i = toks.iter().position(|t| *t == "systemd-run" || t.ends_with("/systemd-run"))?;
     let rest = &toks[i + 1..];
     let user = rest.contains(&"--user");
-    let s = rest.iter().position(|t| *t == "start" || *t == "restart")?;
-    let unit = rest[s + 1..].iter().find(|t| !t.starts_with('-'))?;
-    let ok = unit.chars().all(|c| c.is_ascii_alphanumeric() || "@._-:\\".contains(c));
-    ok.then(|| (user, unit.to_string()))
+    let unit = rest.iter().find_map(|t| t.strip_prefix("--unit="))?;
+    named(unit).map(|u| (user, u))
 }
 
 /// What runs a service, so a start can notice it dying and show its log.
@@ -2485,7 +2496,8 @@ impl Controller {
         r
     }
 
-    /// Stop Basalt's server (the transient unit from the default start command).
+    /// Stop Basalt's server: its configured stop command, or — with none —
+    /// SIGTERM to the process the default start command detached.
     async fn stop_basalt(&self) -> Result<()> {
         let r = self.run_cmd("stop Basalt", &self.cfg.basalt.stop_command()).await;
         let mut st = self.state();
@@ -3254,7 +3266,11 @@ impl Controller {
                 }
                 if !self.basalt_alive_patient().await {
                     self.state().phase = "starting basalt";
-                    let sup = Supervisor::Systemd { user: true, unit: format!("{BASALT_UNIT}.service") };
+                    // Watched as whatever the start command runs: a unit named
+                    // by a systemctl/systemd-run command, or — the default
+                    // detaches Basalt over plain SSH — by its port alone, its
+                    // output going to its log on the PC.
+                    let sup = supervisor_of_cmd(&bc.start_command());
                     let r = self
                         .step_limited(
                             "Starting Basalt",
@@ -3286,6 +3302,12 @@ impl Controller {
                     if let Err(e) = r {
                         if let Err(stop) = self.stop_basalt().await {
                             debug!("stopping the failed Basalt instance: {stop:#}");
+                        }
+                        // With the default start command Basalt runs detached
+                        // and has no unit to query: point at its log, where its
+                        // output went.
+                        if bc.start_cmd.trim().is_empty() {
+                            return Err(anyhow!("{e:#}. Basalt's server log on the PC: {}", bc.serve_log()));
                         }
                         return Err(e);
                     }
@@ -3753,6 +3775,13 @@ mod tests {
         assert_eq!(systemd_unit("~/bin/run-ollama.sh"), None);
         assert_eq!(systemd_unit("curl -X POST http://x/start"), None);
         assert_eq!(systemd_unit("systemctl --user start $(evil)"), None);
+        // systemd-run: a start command can still run a transient unit.
+        assert_eq!(
+            systemd_unit("cd ~/x && systemd-run --user --collect --unit=switchyard-basalt --property=WorkingDirectory=$PWD '/b/basalt' serve --config '/b/c.json'"),
+            Some((true, "switchyard-basalt".into()))
+        );
+        assert_eq!(systemd_unit("systemd-run --unit=foo.service true"), Some((false, "foo.service".into())));
+        assert_eq!(systemd_unit("systemd-run --unit=$(evil) true"), None);
     }
 
     #[test]

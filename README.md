@@ -170,7 +170,7 @@ strata launch --list-presets           # what the proxy will find
 
 That's all the proxy needs: it finds the presets, and the API key `strata launch` made for each one, over SSH. A preset with Access "This computer only" or "Cloudflare tunnel" serves on the PC only and is left out (the proxy log says so).
 
-**Basalt** (skip if you only use Ollama/Strata): build or unpack Basalt (see its docs) into a folder — the examples below use `~/Projects/Basalt-Ampere` — and put your packs and a `basalt_config.json` there. One server lists every model in that file and swaps between them (`max-loaded-models` defaults to 1); the proxy reads that file on each wake and manages the server as a transient systemd user unit (`switchyard-basalt`), so nothing else needs installing on the PC. Start it once by hand to check it works (`./bin/basalt serve --config basalt_config.json`, then stop it); the proxy starts it from then on. If your Basalt needs an API key, set `[basalt] api_key_file` (the proxy passes `--api-key-file` at start and reads the same file on discovery to send the key upstream). Basalt's `host` must answer the proxy (use `0.0.0.0` with a key, and the PC's port in `[basalt] url`; the default `8080` is Strata's port too — the proxy tells the servers apart, and the backends are exclusive anyway).
+**Basalt** (skip if you only use Ollama/Strata): build or unpack Basalt (see its docs) into a folder — the examples below use `~/Projects/Basalt-Ampere` — and put your packs and a `basalt_config.json` there. One server lists every model in that file and swaps between them (`max-loaded-models` defaults to 1); the proxy reads that file on each wake and manages the server over plain SSH — no unit, nothing installed on the PC: it runs `bin/basalt serve` detached (`nohup`), with the output in `switchyard-basalt.log` next to the config. Start it once by hand to check it works (`./bin/basalt serve --config basalt_config.json`, then stop it); the proxy starts it from then on. If your Basalt needs an API key, set `[basalt] api_key_file` (the proxy passes `--api-key-file` at start and reads the same file on discovery to send the key upstream). Basalt's `host` must answer the proxy (use `0.0.0.0` with a key, and the PC's port in `[basalt] url`; the default `8080` is Strata's port too — the proxy tells the servers apart, and the backends are exclusive anyway).
 
 **Passwordless sudo** for the commands the proxy runs (`sudo visudo -f /etc/sudoers.d/switchyard`, replace `YOUR_USER`; see [`contrib/sudoers-switchyard`](contrib/sudoers-switchyard)):
 
@@ -371,7 +371,7 @@ One Basalt server (a router) on the PC; its models come from its own config file
 | `config_path` | `"~/Projects/Basalt-Ampere/basalt_config.json"` | Basalt's config file on the PC; its `models` are read on each wake. |
 | `api_key_file` | unset | A file on the PC with Basalt's `--api-key-file` key (one line). The proxy passes it at start and reads it on discovery. |
 | `auto_discover` | `true` | List every model in Basalt's config file as a model. `false`: only `[[basalt.models]]`. |
-| `start_cmd` / `stop_cmd` | unset | Overrides. By default the proxy starts Basalt as a transient systemd user unit (`switchyard-basalt`: `systemd-run --user … bin/basalt serve --config …`) and stops it with `systemctl --user stop`. |
+| `start_cmd` / `stop_cmd` | unset | Overrides. By default the proxy starts Basalt over plain SSH — `nohup bin/basalt serve --config …` detached in its folder, output to `switchyard-basalt.log` beside the config — and stops it with `pkill -TERM` matched against the server's own command line (Basalt's handler then shuts the engine down), waited for up to 30 s. |
 | `ready_timeout_secs` | `900` | Limit for starting Basalt and loading a model through its router. |
 | `idle_unload_secs` | `1800` | Treat the loaded model(s) as ejected after this long without requests. A request's `keep_alive` overrides it. |
 | `unload_on_eject` | `true` | On an eject, ask Basalt to unload (`POST /v1/unload`); the server keeps running. |
@@ -970,7 +970,7 @@ Open WebUI doesn't accept spaces in model ids, so a preset called `Big 128K` is 
 <details>
 <summary><b>A Basalt model doesn't appear, or Basalt won't start</b></summary>
 
-The proxy log says why (`Basalt model not usable: …`). The common causes: Basalt's config file is not at `[basalt] config_path` (or its `server.port` differs from `[basalt] url` — the log names both); the transient unit failed to start (watch it: `systemctl --user status switchyard-basalt` and `journalctl --user -u switchyard-basalt` on the PC); or the binary needs its folder (the default start command `cd`s there first). `could not read the Basalt setup` means the config (or key file) couldn't be read over SSH. Re-read at once with `POST /proxy/purge?backend=basalt`.
+The proxy log says why (`Basalt model not usable: …`). The common causes: Basalt's config file is not at `[basalt] config_path` (or its `server.port` differs from `[basalt] url` — the log names both); the server failed to start (its log on the PC: `switchyard-basalt.log`, next to the config); or the binary needs its folder (the default start command `cd`s there first). `could not read the Basalt setup` means the config (or key file) couldn't be read over SSH. Re-read at once with `POST /proxy/purge?backend=basalt`.
 </details>
 
 <details>

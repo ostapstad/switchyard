@@ -292,9 +292,6 @@ impl StrataConfig {
     }
 }
 
-/// The transient systemd unit the default Basalt start command runs the server as.
-pub const BASALT_UNIT: &str = "switchyard-basalt";
-
 /// Quote a filesystem path for `sh`: a leading `~/` stays unquoted so the shell expands it.
 fn shell_word(s: &str) -> String {
     fn quoted(s: &str) -> String {
@@ -328,10 +325,17 @@ pub struct BasaltConfig {
     /// proxy passes it to the server at start and reads it during discovery
     /// to authenticate upstream. Unset: Basalt serves without a key.
     pub api_key_file: Option<String>,
-    /// How to start Basalt. Empty: `systemd-run --user` a transient unit that
-    /// runs `cli serve --config config_path` (Basalt has no daemon of its own).
+    /// How to start Basalt. Empty: started over plain SSH — `cli serve
+    /// --config config_path` detached (`nohup`) in its folder, its output in
+    /// `serve_log()`, the SSH command returning at once (Basalt has no daemon
+    /// of its own). A command that starts a unit (`systemctl … start <unit>`,
+    /// `systemd-run … --unit=<unit>`) is watched as that unit while Basalt
+    /// starts; any other command is watched by its port alone, and `stop_cmd`
+    /// has to stop that server itself.
     pub start_cmd: String,
-    /// How to stop Basalt. Empty: stop that transient unit.
+    /// How to stop Basalt. Empty: SIGTERM to the server the default start
+    /// command runs (Basalt's own handler then shuts its engine down cleanly),
+    /// waited for, and forced after 30 s.
     pub stop_cmd: String,
     /// List every model in Basalt's config file on the PC as a model.
     pub auto_discover: bool,
@@ -417,10 +421,17 @@ impl BasaltConfig {
         }
     }
 
-    /// How to start Basalt: the configured command, or a transient systemd
-    /// unit running `cli serve --config config_path` in its folder. The unit
-    /// comes back at once, keeps serving after the SSH session ends, and its
-    /// journal is the log the proxy shows while waiting.
+    /// Where the default start command sends Basalt's server output: a log
+    /// next to Basalt's config, rewritten on every start.
+    pub fn serve_log(&self) -> String {
+        format!("{}/switchyard-basalt.log", self.config_dir())
+    }
+
+    /// How to start Basalt: the configured command, or — plain SSH, no unit —
+    /// `cli serve --config config_path` in its folder, detached: `nohup`
+    /// keeps it past the SSH session (and a proxy restart), the redirects
+    /// keep the SSH channel from hanging on it, and the subshell returns at
+    /// once. Its output goes to `serve_log()`.
     pub fn start_command(&self) -> String {
         if !self.start_cmd.trim().is_empty() {
             return self.start_cmd.clone();
@@ -432,21 +443,28 @@ impl BasaltConfig {
             .map(|f| format!(" --api-key-file {}", shell_word(f)))
             .unwrap_or_default();
         format!(
-            "cd {} && systemd-run --user --collect --unit={BASALT_UNIT} \
-             --property=WorkingDirectory=$PWD {} serve --config {}{}",
+            "( cd {} && exec nohup {} serve --config {}{} ) </dev/null > {} 2>&1 &",
             shell_word(self.config_dir()),
             shell_word(&self.cli),
             shell_word(&self.config_path),
             key,
+            shell_word(&self.serve_log()),
         )
     }
 
-    /// How to stop Basalt: the configured command, or stop the transient unit.
+    /// How to stop Basalt: the configured command, or — matching the plain
+    /// start — SIGTERM to the server process, whose own handler shuts the
+    /// engine down cleanly (the same stop `systemctl` gave the old unit).
+    /// The bracketed patterns (`[s]`, `[b]`) keep pkill/pgrep from matching
+    /// the shell running them; wait up to 30 s, then force.
     pub fn stop_command(&self) -> String {
         if !self.stop_cmd.trim().is_empty() {
             return self.stop_cmd.clone();
         }
-        format!("systemctl --user stop {BASALT_UNIT} || true")
+        "pkill -TERM -f '[s]erve\\.server' 2>/dev/null; i=0; \
+         while pgrep -f '[s]erve\\.server|[b]in/basalt --serve' >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; \
+         pkill -KILL -f '[s]erve\\.server|[b]in/basalt --serve' 2>/dev/null; true"
+            .to_string()
     }
 }
 
@@ -811,5 +829,22 @@ mod tests {
         assert_eq!(preset_profile("  Coder // big  "), "launch-coder-big");
         assert_eq!(preset_profile("128k chat"), "launch-l128k-chat");
         assert_eq!(preset_profile("!!!"), "launch-launch");
+    }
+
+    #[test]
+    fn basalt_starts_and_stops_over_plain_ssh_by_default() {
+        let c = BasaltConfig::default();
+        let start = c.start_command();
+        assert!(start.contains("nohup") && start.contains("serve --config"), "{start}");
+        assert!(!start.contains("systemctl") && !start.contains("systemd-run"), "{start}");
+        assert!(start.ends_with('&'), "the SSH command must return at once: {start}");
+        assert_eq!(c.serve_log(), "~/Projects/Basalt-Ampere/switchyard-basalt.log");
+        let stop = c.stop_command();
+        assert!(stop.contains("pkill -TERM") && stop.contains("[s]erve"), "{stop}");
+        assert!(!stop.contains("systemctl"), "{stop}");
+        // Configured commands still win.
+        let c = BasaltConfig { start_cmd: "custom start".into(), stop_cmd: "custom stop".into(), ..Default::default() };
+        assert_eq!(c.start_command(), "custom start");
+        assert_eq!(c.stop_command(), "custom stop");
     }
 }
