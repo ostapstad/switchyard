@@ -455,15 +455,17 @@ impl BasaltConfig {
     /// How to stop Basalt: the configured command, or — matching the plain
     /// start — SIGTERM to the server process, whose own handler shuts the
     /// engine down cleanly (the same stop `systemctl` gave the old unit).
-    /// The bracketed patterns (`[s]`, `[b]`) keep pkill/pgrep from matching
-    /// the shell running them; wait up to 30 s, then force.
+    /// The pattern asks for `--engine-bin`, a flag only Basalt's server takes
+    /// (Strata's shares the `serve.server` module name); the bracketed first
+    /// letters keep pkill/pgrep from matching the shell running them. Wait
+    /// up to 30 s, then force.
     pub fn stop_command(&self) -> String {
         if !self.stop_cmd.trim().is_empty() {
             return self.stop_cmd.clone();
         }
-        "pkill -TERM -f '[s]erve\\.server' 2>/dev/null; i=0; \
-         while pgrep -f '[s]erve\\.server|[b]in/basalt --serve' >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; \
-         pkill -KILL -f '[s]erve\\.server|[b]in/basalt --serve' 2>/dev/null; true"
+        "pkill -TERM -f '[s]erve\\.server.*--engine-bin' 2>/dev/null; i=0; \
+         while pgrep -f '[s]erve\\.server.*--engine-bin|[b]in/basalt --serve' >/dev/null 2>&1 && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; \
+         pkill -KILL -f '[s]erve\\.server.*--engine-bin|[b]in/basalt --serve' 2>/dev/null; true"
             .to_string()
     }
 }
@@ -841,6 +843,9 @@ mod tests {
         assert_eq!(c.serve_log(), "~/Projects/Basalt-Ampere/switchyard-basalt.log");
         let stop = c.stop_command();
         assert!(stop.contains("pkill -TERM") && stop.contains("[s]erve"), "{stop}");
+        // Strata's server shares the serve.server module name: the pattern
+        // must ask for Basalt's own --engine-bin flag or it would kill Strata.
+        assert!(stop.contains("--engine-bin"), "{stop}");
         assert!(!stop.contains("systemctl"), "{stop}");
         // Configured commands still win.
         let c = BasaltConfig { start_cmd: "custom start".into(), stop_cmd: "custom stop".into(), ..Default::default() };
