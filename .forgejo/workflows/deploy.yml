@@ -129,7 +129,7 @@ jobs:
           # rebuilt in the publish step, so nothing is uploaded.
           cd repo/extension
           cargo zigbuild --release --target aarch64-apple-darwin
-          bash ../scripts/tcext/pack.sh --version 0.0.0-dev \
+          bash ../scripts/tcext/pack.sh --version 0.0.0 \
             --binary target/aarch64-apple-darwin/release/switchyard \
             --out /tmp/smoke
       - name: publish the extension zip (tags only)
