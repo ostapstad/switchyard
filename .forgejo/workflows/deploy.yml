@@ -114,6 +114,10 @@ jobs:
           # container is root, so --break-system-packages lands the wheel's
           # cargo-zigbuild binary in /usr/local/bin, on PATH.
           python3 -m pip install --break-system-packages cargo-zigbuild==0.25.1
+          # The rust image ships only the host target; both zigbuild steps
+          # cross-compile to darwin/arm64, whose core/std must be installed
+          # (rust:1-bookworm has no aarch64-apple-darwin: E0463 without this).
+          rustup target add aarch64-apple-darwin
       - name: build the proxy
         run: cd repo && cargo build --locked
       - name: test the extension natively
