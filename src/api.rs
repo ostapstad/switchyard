@@ -69,6 +69,7 @@ fn control_router(ctl: Ctl) -> Router<Ctl> {
         .route("/proxy/eject", post(proxy_eject))
         .route("/proxy/purge", post(proxy_purge))
         .route("/proxy/basalt-metrics", get(proxy_basalt_metrics))
+        .route("/proxy/basalt-monitor", get(proxy_basalt_monitor))
         .route_layer(axum::middleware::from_fn_with_state(ctl, require_control_key))
 }
 
@@ -1136,6 +1137,27 @@ async fn proxy_basalt_metrics(State(ctl): State<Ctl>, Query(q): Query<ControlQue
             reply(StatusCode::OK, wrapped, msg, q.text())
         }
         Err(e) => reply(StatusCode::BAD_GATEWAY, json!({ "error": format!("{e:#}") }), format!("❌ Reading Basalt's metrics failed: {e:#}"), q.text()),
+    }
+}
+
+/// GET /proxy/basalt-monitor: Basalt's own /api/monitor and /slots in one JSON
+/// object, `{"monitor": ..., "slots": ...}`, both verbatim (for the extension's
+/// monitor). Answers only while Basalt runs; never wakes the PC.
+async fn proxy_basalt_monitor(State(ctl): State<Ctl>, Query(q): Query<ControlQuery>) -> Response {
+    if !ctl.cfg.basalt.enabled {
+        return reply(StatusCode::NOT_FOUND, json!({ "error": "Basalt is disabled in the proxy config" }), "❌ Basalt is disabled in the proxy config.".into(), q.text());
+    }
+    if !ctl.state().basalt_up {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "Basalt is not running" }), format!("Basalt is not running ({} may be asleep).", ctl.cfg.pc.name), q.text());
+    }
+    match ctl.basalt_monitor().await {
+        Ok(mon) => {
+            let n = mon.pointer("/monitor/requests").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            let msg = format!("Basalt: {n} request(s) in its monitor.");
+            // `message` is the control API's own field; monitor and slots stay verbatim.
+            reply(StatusCode::OK, mon, msg, q.text())
+        }
+        Err(e) => reply(StatusCode::BAD_GATEWAY, json!({ "error": format!("{e:#}") }), format!("❌ Reading Basalt's monitor failed: {e:#}"), q.text()),
     }
 }
 

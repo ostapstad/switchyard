@@ -941,6 +941,7 @@ check "Basalt port without key -> 401" test "$(curl -s -o /dev/null -w '%{http_c
 check "in /proxy/models"    has "$(curl -s -H "$AUTH" $P/proxy/models)" '"basalt":\["qwen4","deepseek"\]'
 check "unknown basalt model rejected by wake" has "$(curl -s -X POST -H "$AUTH" "$P/proxy/wake?backend=basalt&model=nope&format=text")" 'Unknown Basalt model'
 check "basalt metrics while stopped -> 503" test "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" $P/proxy/basalt-metrics)" = 503
+check "basalt monitor while stopped -> 503" test "$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" $P/proxy/basalt-monitor)" = 503
 out=$(curl -s -N -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen4","stream":true,"messages":[{"role":"user","content":"hi"}]}')
 check "wake progress shown"        has "$out" 'Waking AI PC'
 check "Basalt started"             has "$out" 'Starting Basalt'
@@ -953,6 +954,13 @@ check "ready_models has it"        has "$(curl -s -H "$AUTH" $P/proxy/status)" '
 m=$(curl -s -H "$BAUTH" $B/v1/models)
 check "Loaded indicator on qwen4"  has "$m" '"loaded":true'
 check "metrics through the proxy"  has "$(curl -s -H "$AUTH" $P/proxy/basalt-metrics)" '"tok_s":41.2'
+mon=$(curl -s -H "$AUTH" $P/proxy/basalt-monitor)
+check "monitor through the proxy"       has "$mon" '"requests":\['
+check "  slots alongside"               has "$mon" '"slots":\['
+check "  monitor verbatim (in_flight)"  has "$mon" '"capacity":4,"in_flight":1'
+check "  a generating record"           has "$mon" '"finished_at":null.*"state":"generating"'
+check "  a completed record's draft"    has "$mon" '"draft_n":6,"draft_n_accepted":4'
+check "  busy slot with tok_s"          has "$mon" '"is_processing":true,"state":"decoding","tok_s":20.0'
 r=$(curl -s -H "$BAUTH" $B/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"qwen4","drop_me":1,"custom_field":42,"messages":[{"role":"user","content":"hi"}]}')
 check "non-streaming response"     has "$r" '"content":"Hello from basalt"'
 check "drop_params removed"        lacks "$r" 'drop_me'

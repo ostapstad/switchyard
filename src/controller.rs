@@ -1613,6 +1613,32 @@ impl Controller {
         r.json().await.context("Basalt's /metrics was not JSON")
     }
 
+    /// One GET on the probe client like `basalt_metrics`: the client's 2s connect
+    /// timeout plus a 10s per-request timeout, with Basalt's key attached.
+    fn basalt_probe_get(&self, path: &'static str) -> impl Future<Output = Result<Value>> + '_ {
+        async move {
+            let r = self
+                .basalt_req(&self.probe, reqwest::Method::GET, path)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .with_context(|| format!("reading Basalt's {path}"))?;
+            if !r.status().is_success() {
+                bail!("Basalt answered HTTP {} for {path}", r.status().as_u16());
+            }
+            r.json().await.with_context(|| format!("Basalt's {path} was not JSON"))
+        }
+    }
+
+    /// Basalt's /api/monitor and /slots as one object (for the extension's
+    /// monitor): both read on the probe client at the same time — one failing
+    /// fails both (all-or-nothing).
+    pub async fn basalt_monitor(&self) -> Result<Value> {
+        let (monitor, slots) =
+            tokio::try_join!(self.basalt_probe_get("/api/monitor"), self.basalt_probe_get("/slots"))?;
+        Ok(json!({ "monitor": monitor, "slots": slots }))
+    }
+
     /// A read (GET, HEAD) passed to Basalt as it is: one attempt.
     pub async fn basalt_read(
         &self,

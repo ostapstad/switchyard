@@ -33,7 +33,7 @@ switchyard sits between [Open WebUI](https://github.com/open-webui/open-webui) a
 - [Configuration](#configuration)
 - [Using it from Open WebUI](#using-it-from-open-webui)
 - [Control API and curl](#control-api-and-curl)
-- [Tinycast and Raycast extension](#tinycast-and-raycast-extension)
+- [Tinycast extension (.tcext)](#tinycast-extension-tcext)
 - [Tinycast and Shortcuts on a Mac](#tinycast-and-shortcuts-on-a-mac)
 - [Apple Shortcuts](#apple-shortcuts)
 - [Remote access with Caddy](#remote-access-with-caddy)
@@ -519,50 +519,89 @@ A backend that runs is read again at once; the other's models come back the next
 
 ---
 
-## Tinycast and Raycast extension
+## Tinycast extension (.tcext)
 
-[`extension/`](extension) is **Switchyard** (`switchyard`), an extension for [Tinycast](https://github.com/abue-ammar/tinycast) and [Raycast](https://www.raycast.com): the AI PC in your Mac's launcher, with native lists and pages instead of command output.
+[`extension/`](extension) is **Switchyard** (`switchyard`), a native Tinycast extension: the AI PC in your Mac's launcher, with native lists and pages instead of command output. It is written in Rust and ships as a native Tinycast bundle — a `switchyard.tcext` directory (a `Contents/MacOS/switchyard` binary, a `Contents/Resources/extension.json` manifest and assets) inside the release zip `switchyard-extension-<tag>.zip` (unzipping yields the `switchyard.tcext` folder). Extensions in the old Raycast/JS format no longer load on Tinycast ≥0.23.
+
+It ships 14 commands:
 
 | Command | What it does |
 |---|---|
-| **Preheat Model** | Your Strata presets, Basalt models and Ollama models in a searchable list, filterable by backend, tagged *Loaded*, *Loading…* or *Running*. ↵ preheats; ⌘↵ preheats and counts until the model answers (or says why its start failed); ⌘K picks an Ollama context size; ⌘E ejects (Strata or Ollama). |
-| **Host Status** | The proxy's status, live: the PC, Strata, Ollama, what's ready, when the PC sleeps, the last error. Actions to preheat, wake, eject, sleep (asks first) and open the monitor. |
-| **Strata Monitor** | Strata's monitor (`strata monitor --once`, over SSH), refreshed every 3 s inside the launcher. ⌘T opens the full interactive monitor in Terminal. |
+| **Preheat Model** (`models`) | Your Strata presets, Basalt models and Ollama models in a searchable list, filterable by backend, tagged *Loaded*, *Loading…* or *Running*. ↵ preheats; ⌘↵ preheats and counts until the model answers (or says why its start failed); ⌘K picks an Ollama context size; ⌘E ejects (Strata or Ollama). |
+| **Host Status** (`status`) | The proxy's status, live: the PC, Strata, Ollama, what's ready, when the PC sleeps, the last error. Actions to preheat, wake, eject, sleep (asks first) and open the monitor. |
+| **Strata Monitor** (`monitor`) | Strata's monitor (`strata monitor --once`, over SSH), refreshed every 3 s inside the launcher. ⌘T opens the full interactive monitor in Terminal. |
 | **Basalt Monitor** | Basalt's metrics through the proxy (loaded model, tok/s), refreshed every 3 s. |
-| **Menu Bar** | Open WebUI's logo in the menu bar, with what's loaded (or happening) as its title, and a menu with the status, a **Preheat** submenu of every model, and the actions. While a sleep countdown is running it offers **Cancel sleep countdown** (and **Resume sleep countdown** once cancelled). Refreshes every 30 s and whenever you open it. |
+| **Basalt Stats** (`basalt-stats`) | Live Basalt inference stats from its monitor API: single-stream per-request rates (decode tok/s, first-token time, prefill, cache hits, draft acceptance) and parallel/batched stats (in-flight vs capacity, running vs batch slots, per-slot throughput). |
+| **Menu Bar** (`menu-bar`) | Open WebUI's logo in the menu bar, with what's loaded (or happening) as its title, and a menu with the status, a **Preheat** submenu of every model, and the actions. While a sleep countdown is running it offers **Cancel sleep countdown** (and **Resume sleep countdown** once cancelled). Refreshes every 30 s and whenever you open it. |
 | **Preheat Strata** | One step: starts Strata with the running preset, or else the first one. |
 | **Preheat Basalt** | One step: starts Basalt and loads its loaded or first model. |
 | **Preheat Model by Name** | Type a model, optionally an Ollama context (`64k`, `65536`). |
 | **Wake Host**, **Sleep Host**, **Eject All Models** (Strata's and Ollama's), **Refresh Model Lists** | One step each; the proxy's reply appears as a short message. |
 | **Strata Monitor in Terminal** | Wakes the PC if needed, then opens `strata monitor` in a new window of your terminal app. |
 
-Every command is separate, so you can turn on only the ones you use: in Tinycast, **Settings → Extensions → Switchyard** has a checkbox (and a hotkey field) for each command, and the menu bar one has **Show in menu bar**; in Raycast, **Settings → Extensions → Switchyard** enables or disables each command.
+Every command is separate, so you can turn on only the ones you use: in Tinycast, **Settings → Extensions → Switchyard** has a checkbox (and a hotkey field) for each command, and the menu bar one has **Show in menu bar**.
+
+### Parity with the Raycast-era extension
+
+The Rust extension is a behavioral port of the original Raycast/TypeScript
+extension: same commands, same preferences, the same proxy calls and the same
+on-screen texts. A few behaviors of the old extension are not representable on
+Tinycast ≥0.23 and are deliberately dropped or adapted:
+
+- **No cross-command jumps.** The menu-bar items "Status…", "Strata Monitor…"
+  and "Basalt Monitor…" used to launch the matching command; Tinycast has no
+  mechanism for one command to launch another, so those items are gone, and the
+  menu-bar error line is shown but no longer clickable. "Strata Monitor in
+  Terminal" and "Refresh Model Lists" stay — they run as side effects.
+- **No tooltips, no icons.** The Tinycast menu-bar wire carries no tooltip or
+  icon fields, so the menu-bar icon and the per-item icons are dropped, and
+  item subtitles are folded into the item titles instead.
+- **No view titles.** The List/Detail wire has no title field, so the list
+  views lose their navigation titles; Basalt Stats keeps a `# Basalt Stats`
+  heading in its markdown body instead.
+- **Toasts are one-shot.** The old extension animated a toast through
+  preheat → waiting → ready; Tinycast can only show a fire-and-forget HUD, so
+  each action shows its fixed text once ("Preheating …", "Ejecting …") and the
+  re-rendered view is the progress feedback.
+- **`isLoading` is always false.** The extension fetches synchronously per
+  render, so lists never show a loading state.
+- **Event-driven, not polled.** The old extension polled the proxy on a timer;
+  the Rust extension re-renders only on Tinycast events (screen shown, action
+  taken), so the menu-bar interval costs no background traffic.
+- **Slightly wider terminal support.** "Open in Terminal" recognizes Kitty,
+  Alacritty and WezTerm by name, in addition to the old Ghostty → Terminal.app
+  fallback.
+- **No empty-list action.** The Models view's empty state cannot carry a
+  "Refresh Model Lists" button (the Tinycast empty-state wire is
+  `{kind, title, message}`); refresh from the command palette instead.
+- **No stale data on outage.** The old extension kept showing the last known
+  status with a "Can't read the proxy right now" banner when the proxy was
+  unreachable; this port renders fresh on every show, so an unreachable proxy
+  shows the "## Can't read the proxy" error page instead of stale rows.
 
 ### Install
 
-**Tinycast:** download `switchyard-extension-vX.Y.Z.zip` from the project's **Releases**, unzip it, then **Settings → Extensions**: turn extensions on, **Install New → Add from folder**, and pick the unzipped `switchyard` folder. (Building from source instead: copy `extension/dist` there.) To update later, install the newer release the same way.
-
-**Raycast:** on the Mac, with Node.js installed: `cd extension && npm install && npm run dev` (this imports it into Raycast; stop it with Ctrl+C and the extension stays).
+On a release Tinycast ≥0.23 there is **currently no end-user install path**: bundle discovery is DEBUG-build-only and extension signing is anchored to Tinycast's author. The only working path today: run a Tinycast DEBUG build (built from source) with developer mode enabled, and place the bundle at `~/Library/Application Support/DeveloperExtensions/switchyard.tcext` (copy or symlink; the target directory keeps the `.tcext` name). Expect a real install path (store) in a future Tinycast release; until then the zip is the artifact and the DEBUG path is the documented workaround.
 
 Then open any of its commands once; it asks for its settings:
 
 | Setting | |
 |---|---|
-| **Proxy URL** | `http://<server-ip>:11434`, or your Caddy domain from outside |
-| **Control API Key** | `control_api_key` (kept in the launcher's settings store, not in a file) |
-| **SSH Login on the Host** | for the two monitor commands, e.g. `you@192.168.1.50` or a `Host` from `~/.ssh/config`. It needs a key without a password prompt: `ssh-keygen -t ed25519`, then `ssh-copy-id you@192.168.1.50` |
-| **Strata Command on the PC** | default `~/.local/bin/strata` |
-| **Terminal App** | the app the full monitor opens in: **Choose…** any app. Not set: Ghostty when it's installed, else Terminal. Ghostty, kitty, Alacritty and WezTerm are started with the monitor as their command; Terminal, iTerm2 and other apps are handed a script file to run |
+| **Proxy URL** (`proxy-url`) | The proxy's main port, e.g. `http://<server-ip>:11434`, or your Caddy domain from outside |
+| **Control API Key** (`api-key`) | `control_api_key` from the proxy's `config.toml` |
+| **SSH Login on the Host** (`pc-ssh`) | For the two monitor commands, e.g. `you@192.168.1.50` or a `Host` from `~/.ssh/config`. It needs a key without a password prompt: `ssh-keygen -t ed25519`, then `ssh-copy-id you@192.168.1.50` |
+| **Strata Command on the PC** (`strata-cli`) | Default `~/.local/bin/strata` |
+| **Terminal App** (`terminal`) | The app the full monitor opens in: **Choose…** any app. Not set: Ghostty when it's installed, else Terminal. Ghostty, kitty, Alacritty and WezTerm are started with the monitor as their command; Terminal, iTerm2 and other apps are handed a script file to run |
 
 The monitor reaches the PC over SSH, which works on your home network (or over a VPN); everything else goes through the proxy, so it also works through Caddy from anywhere.
 
-In Ghostty (1.3 or newer) the monitor opens through Ghostty's AppleScript support: the first time, macOS asks to let Tinycast (or Raycast) control Ghostty. Older Ghostty versions are started with `-e` instead, and may ask before running the monitor.
+In Ghostty (1.3 or newer) the monitor opens through Ghostty's AppleScript support: the first time, macOS asks to let Tinycast control Ghostty. Older Ghostty versions are started with `-e` instead, and may ask before running the monitor.
 
 Inside the extension the PC goes by the proxy's [`[pc] name`](#pc) (default "AI PC"): set it there once, and the chat progress, curl replies and the extension all use it.
 
 The icon and menu bar icon are Open WebUI's logo (the menu bar's resized to its 18 pt size), under the Open WebUI License (`extension/assets/ICON-NOTICE.txt`); the extension isn't affiliated with Open WebUI.
 
-To change the extension: edit `extension/src`, run `npm run build` (Raycast's `ray build`, into `dist`) and add the folder again.
+To change the extension: edit `extension/src` (Rust), rebuild with `cargo build` inside `extension/`, and copy the new `switchyard` binary into the bundle's `Contents/MacOS/`.
 
 ---
 
@@ -875,6 +914,7 @@ Long cold starts are fine: Caddy has no response timeout, and the progress keeps
 | `POST /proxy/keep-awake[?on=false]` | Cancel the sleep countdown: while on, neither the idle suspend nor an eject's grace suspend fires (a pending eject sleep is cancelled at once). `on=false` resumes the countdown with a fresh idle timer. Refused while the PC is asleep or already suspending. |
 | `POST /proxy/purge[?backend=ollama\|strata\|basalt]` | Forget the cached model lists; a running backend (and, for Strata/Basalt, the presets/models) is read again at once. |
 | `GET /proxy/basalt-metrics` | Basalt's own `/metrics` through the proxy (`{"metrics": …}`). Only while Basalt runs; never wakes the PC. |
+| `GET /proxy/basalt-monitor` | Basalt's per-request monitor records and per-slot stats through the proxy (`{monitor, slots, message}`). 404 when Basalt is disabled, 503 when Basalt is down (never wakes the PC), 502 on upstream failure. |
 
 All `/proxy/*` calls accept `format=text`.
 
@@ -1022,7 +1062,7 @@ Another service uses the port (Open WebUI itself often listens on 8080). Check w
 ```bash
 cargo test                       # unit tests
 cargo build && tests/e2e.sh      # end-to-end, against a simulated PC
-(cd extension && npm install && npm run build) && tests/extension.sh   # the extension's commands, against the same
+(cd extension && cargo build)    # the native extension binary (Rust)
 ```
 
 `tests/mock_pc.py` simulates the PC on localhost: a Wake-on-LAN listener, an SSH port that only opens while it's "awake", Ollama, Strata 0.2 (profiles, `/health`, `/v1/load`, `/v1/unload`, `503`s, aliases, an image model, per-profile keys) and Basalt (a router with keyed `/v1/models`, `/v1/load|unload`, `/metrics`). `tests/fakebin/` holds a fake `strata` Terminal (`runtime`, `launch --list-presets`, `profile list`, with run configs the test writes) and fake `systemctl`, `journalctl` and `ss`.
@@ -1040,7 +1080,7 @@ src/
   wol.rs         magic packets
   remote.rs      commands over SSH
 contrib/         sudoers example
-extension/       Tinycast/Raycast extension: src/ (TypeScript, React), dist/ (built, ready to add)
+extension/       Tinycast native extension (.tcext): src/ (Rust), built into the switchyard.tcext bundle
 ```
 
 ### Continuous deployment
@@ -1051,9 +1091,9 @@ the pipeline runs on Forgejo, entirely on the server:
 
 - `test` lane (`rust:1-bookworm`): `cargo build --release` and `cargo test`, with
   `/mnt/vm-data/ci/cache/switchyard-cargo` kept between runs.
-- `extension` lane (also `rust:1-bookworm`, with node 22): typechecks, builds
-  and tests the extension. On a `v*` tag it also uploads
-  `switchyard-extension-vX.Y.Z.zip` to a Forgejo release.
+- `extension` lane (also `rust:1-bookworm`): builds and tests the extension.
+  On a `v*` tag it also uploads `switchyard-extension-<tag>.zip` to a
+  Forgejo release.
 - `image` lane (`docker:29`, host docker socket): builds the image once and
   tags it `:<commit>`, `:latest` and, on a tag, `:<tag>`
   (`git.ostapstad.com/ostapstad/switchyard`).

@@ -3,9 +3,12 @@
 #
 # Jobs, on the runner labels registered on the server:
 #   test      (ci)     – rust:1-bookworm; compiles and runs the unit tests
-#   extension (ci)     – rust:1-bookworm + node 22; typechecks, builds and
-#                        tests the Tinycast/Raycast extension. On a `v*` tag it
-#                        also attaches the built dist to a Forgejo release.
+#   extension (ci)     – rust:1-bookworm + zig 0.17.1 + cargo-zigbuild; native
+#                        rust tests for the Tinycast extension plus a
+#                        zigbuild cross-compile and pack smoke test. On a `v*`
+#                        tag it self-builds the darwin/arm64 binary and
+#                        attaches the packed switchyard.tcext zip to the
+#                        Forgejo and GitHub releases.
 #   image     (deploy) – docker:29 with the host docker socket; builds the
 #                        image once and tags it :<commit>, :latest and (on a
 #                        tag) :<tag>.
@@ -94,28 +97,37 @@ jobs:
           git config --global credential.helper store
           git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://$HOST/$GITHUB_REPOSITORY.git" repo
           rm -f "$HOME/.git-credentials"
-      - name: install node 22
+      - name: install the cross-compile and pack toolchain
         run: |
           set -e
-          # python3 drives the extension tests (mock PC); Debian's node is too
-          # old, and @raycast/api 2.7.3 needs node >= 22.22.2.
+          # python3 validates the manifest (pack.sh); zip keeps the +x bit that
+          # python3 -m zipfile drops.
           apt-get update
-          apt-get install -y --no-install-recommends python3
-          VER=$(curl -fsSL https://nodejs.org/dist/index.json \
-            | grep -o '"version":"v22[^"]*"' | head -1 | cut -d'"' -f4)
-          curl -fsSL "https://nodejs.org/dist/$VER/node-$VER-linux-x64.tar.gz" | tar -xz -C /usr/local --strip-components=1
-          node --version
-          npm --version
-      - name: build the proxy the extension tests drive
+          apt-get install -y --no-install-recommends python3 python3-pip zip
+          # Pinned zig. Unlike the node tarball, its has no bin/ directory –
+          # the binary sits at the version-dir root – so strip that directory
+          # and extract straight into /usr/local/bin, which is on PATH.
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" \
+            | tar -xJ -C /usr/local/bin --strip-components=1
+          zig version
+          # Debian marks the system python EXTERNALLY-MANAGED (PEP 668); the
+          # container is root, so --break-system-packages lands the wheel's
+          # cargo-zigbuild binary in /usr/local/bin, on PATH.
+          python3 -m pip install --break-system-packages cargo-zigbuild==0.25.1
+      - name: build the proxy
         run: cd repo && cargo build --locked
-      - name: install, typecheck and build the extension
+      - name: test the extension natively
+        run: cd repo/extension && cargo test
+      - name: cross-compile and pack smoke test
         run: |
+          set -eu
+          # Proves the release cross path compiles; the artifact itself is
+          # rebuilt in the publish step, so nothing is uploaded.
           cd repo/extension
-          npm ci
-          npm run typecheck
-          npm run build
-      - name: test the built extension
-        run: cd repo && tests/extension.sh
+          cargo zigbuild --release --target aarch64-apple-darwin
+          bash ../scripts/tcext/pack.sh --version 0.0.0-dev \
+            --binary target/aarch64-apple-darwin/release/switchyard \
+            --out /tmp/smoke
       - name: publish the extension zip (tags only)
         env:
           # Optional: a GitHub token with `repo` (or contents:write) scope, to
@@ -131,10 +143,18 @@ jobs:
           fi
           TAG="${GITHUB_REF#refs/tags/}"
           ZIP="/tmp/switchyard-extension-$TAG.zip"
-          # A folder the launcher can add directly: package.json at its root.
-          rm -rf /tmp/rel && mkdir -p /tmp/rel/switchyard
-          cp -a repo/extension/dist/. /tmp/rel/switchyard/
-          (cd /tmp/rel && python3 -m zipfile -c "$ZIP" switchyard)
+          # Self-build: cross-compile the darwin/arm64 binary (the toolchain
+          # from the earlier steps in this job), pack the switchyard.tcext
+          # bundle, then zip the folder itself – `zip` keeps the +x bit that
+          # python3 -m zipfile drops, and unzipping yields switchyard.tcext/.
+          rm -rf /tmp/rel
+          cd repo/extension
+          cargo zigbuild --release --target aarch64-apple-darwin
+          bash ../scripts/tcext/pack.sh --version "$TAG" \
+            --binary target/aarch64-apple-darwin/release/switchyard \
+            --out /tmp/rel
+          cd /tmp/rel
+          zip -rq "$ZIP" switchyard.tcext
           TAG="$TAG" ZIP="$ZIP" python3 - <<'PY'
           import json, os, urllib.error, urllib.request
 
@@ -143,9 +163,10 @@ jobs:
           zip_path = os.environ["ZIP"]
           name = os.path.basename(zip_path)
           body = (
-              "The Switchyard extension for Tinycast and Raycast, built from this tag.\n\n"
-              "Install: unzip it and add the `switchyard` folder in "
-              "Settings → Extensions → Install New → Add from folder.\n\n"
+              "The Switchyard Tinycast extension, a DEBUG build from this tag.\n\n"
+              "Install: unzip it and place the `switchyard.tcext` folder in "
+              "~/Library/Application Support/DeveloperExtensions/ – the README "
+              "carries the full install reality.\n\n"
               "The proxy (Docker image) lives in this repository; see the README "
               "for `docker compose` and the published image tags."
           )

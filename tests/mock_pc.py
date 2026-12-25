@@ -355,6 +355,34 @@ class Basalt(Quiet):
             loaded = sorted(state["basalt_loaded"])
             return self.send_json({"live": {"tok_s": 41.2, "generated": 123}, "loaded_models": loaded,
                                    "queue_limits": {"waiting": 0}})
+        if self.path == "/api/monitor":
+            # One completed request (with timings, usage and draft numbers) and one
+            # still generating (finished_at null), plus the queue's in_flight/capacity.
+            return self.send_json({"requests": [
+                {"id": "req_done", "path": "/v1/chat/completions", "model": "qwen4",
+                 "started_at": "2026-12-25T10:00:00Z", "finished_at": "2026-12-25T10:00:04Z",
+                 "state": "completed", "stream": False,
+                 "usage": {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46,
+                           "prompt_tokens_details": {"cached_tokens": 8},
+                           "completion_tokens_details": {"reasoning_tokens": 5}},
+                 "timings": {"prompt_n": 12, "prompt_ms": 90.0, "prompt_per_second": 133.3,
+                             "predicted_n": 34, "predicted_ms": 1700.0, "predicted_per_second": 20.0,
+                             "read_ms": 4.0, "read_per_second": 3000.0, "cache_n": 8,
+                             "decode_windows": 2, "decode_window_tokens": 34,
+                             "draft_n": 6, "draft_n_accepted": 4},
+                 "wallclock_s": 4.0, "first_token_s": 0.35, "error": None, "http_status": 200},
+                {"id": "req_gen", "path": "/v1/chat/completions", "model": "deepseek",
+                 "started_at": "2026-12-25T10:01:00Z", "finished_at": None,
+                 "state": "generating", "stream": True,
+                 "usage": None, "timings": None,
+                 "wallclock_s": None, "first_token_s": None, "error": None, "http_status": None}],
+                "in_flight": 1, "capacity": 4})
+        if self.path == "/slots":
+            # One slot decoding (tok_s/ttft_s/ctx_used set), one idle.
+            return self.send_json([{"is_processing": True, "state": "decoding",
+                                    "tok_s": 20.0, "ttft_s": 0.35, "ctx_used": 1234, "draft_len": 4},
+                                   {"is_processing": False, "state": "idle",
+                                    "tok_s": None, "ttft_s": None, "ctx_used": 0, "draft_len": 0}])
         if self.path == "/v1/status":
             return self.send_json({"service": "basalt", "startup": {"state": "ready"}, "models": basalt_model_list()})
         self.send_json({"error": "nope"}, 404)

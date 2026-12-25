@@ -4,3 +4,6 @@
 /config.toml
 
 __pycache__/
+
+# Rust build artifacts for the Tinycast extension
+/extension/target
